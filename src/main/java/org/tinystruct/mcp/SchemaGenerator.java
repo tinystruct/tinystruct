@@ -20,6 +20,7 @@ import org.tinystruct.system.annotation.Action;
 import org.tinystruct.system.annotation.Argument;
 
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.*;
 
 /**
@@ -106,7 +107,7 @@ final class SchemaGenerator {
 
         for (Method method : toolClass.getDeclaredMethods()) {
             Action action = method.getAnnotation(Action.class);
-            if (action != null) {
+            if (action != null && Modifier.isPublic(method.getModifiers())) {
                 if (!operations.contains(method.getName())) {
                     operations.add(method.getName());
                 }
@@ -150,9 +151,7 @@ final class SchemaGenerator {
                 }
             }
 
-            List<String> currentRequired = schema.get("required") instanceof String[]
-                    ? Arrays.asList((String[]) schema.get("required"))
-                    : Collections.<String>emptyList();
+            List<String> currentRequired = stringList(schema.get("required"));
 
             if (allRequired == null) {
                 allRequired = new ArrayList<>(currentRequired);
@@ -162,5 +161,44 @@ final class SchemaGenerator {
         }
 
         return createObjectSchema(mergedProperties, allRequired != null ? allRequired : Collections.<String>emptyList());
+    }
+
+    /**
+     * Reads a JSON-Schema string list such as {@code required} or {@code enum}. Schemas built in
+     * code hold a {@code String[]}; schemas parsed from JSON (for example tools received by
+     * {@link MCPClient}) hold {@link org.tinystruct.data.component.Builders} of single values.
+     *
+     * @param value The schema value
+     * @return The strings, or an empty list when the value is absent or not a list
+     */
+    static List<String> stringList(Object value) {
+        if (value == null) {
+            return Collections.emptyList();
+        }
+        List<String> out = new ArrayList<>();
+        if (value instanceof String[]) {
+            out.addAll(Arrays.asList((String[]) value));
+        } else if (value instanceof Object[]) {
+            for (Object o : (Object[]) value) {
+                if (o != null) {
+                    out.add(o.toString());
+                }
+            }
+        } else if (value instanceof Collection) {
+            for (Object o : (Collection<?>) value) {
+                if (o instanceof Builder && ((Builder) o).isSingleValue()) {
+                    o = ((Builder) o).getValue();
+                }
+                if (o != null) {
+                    out.add(o.toString());
+                }
+            }
+        } else if (value instanceof Builder && ((Builder) value).isSingleValue()
+                && ((Builder) value).getValue() instanceof Object[]) {
+            return stringList(((Builder) value).getValue());
+        } else {
+            return Collections.emptyList();
+        }
+        return out;
     }
 }

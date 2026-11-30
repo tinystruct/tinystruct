@@ -175,25 +175,17 @@ public class MCPTool extends AbstractMCPResource {
         List<String> validationErrors = new ArrayList<>();
 
         // Check required parameters
-        if (schema.containsKey("required")) {
-            Object requiredObj = schema.get("required");
-            if (requiredObj instanceof String[]) {
-                String[] required = (String[]) requiredObj;
-                for (String param : required) {
-                    if (!builder.containsKey(param) || builder.get(param) == null) {
-                        validationErrors.add("Missing required parameter: " + param);
-                    }
-                }
+        for (String param : SchemaGenerator.stringList(schema.get("required"))) {
+            if (!builder.containsKey(param) || builder.get(param) == null) {
+                validationErrors.add("Missing required parameter: " + param);
             }
         }
 
         // Check parameter types and constraints
-        if (schema.containsKey("properties") && !builder.isEmpty()) {
-            Builder properties = (Builder) schema.get("properties");
+        if (schema.get("properties") instanceof Builder properties && !builder.isEmpty()) {
 
             for (String paramName : builder.keySet()) {
-                if (properties.containsKey(paramName)) {
-                    Builder paramSchema = (Builder) properties.get(paramName);
+                if (properties.get(paramName) instanceof Builder paramSchema) {
                     Object paramValue = builder.get(paramName);
 
                     // Skip null values (already checked in required validation)
@@ -211,23 +203,14 @@ public class MCPTool extends AbstractMCPResource {
                     }
 
                     // Enum validation
-                    if (paramSchema.containsKey("enum")) {
-                        Object enumObj = paramSchema.get("enum");
-                        if (enumObj instanceof String[]) {
-                            String[] enumValues = (String[]) enumObj;
-                            boolean valid = false;
-                            for (String enumValue : enumValues) {
-                                if (enumValue.equals(paramValue.toString())) {
-                                    valid = true;
-                                    break;
-                                }
-                            }
-                            if (!valid) {
-                                validationErrors.add("Parameter '" + paramName + "' has invalid value. Expected one of: " +
-                                                    String.join(", ", enumValues) + ", Got: " + paramValue);
-                            }
-                        }
+                    List<String> enumValues = SchemaGenerator.stringList(paramSchema.get("enum"));
+                    if (!enumValues.isEmpty() && !enumValues.contains(paramValue.toString())) {
+                        validationErrors.add("Parameter '" + paramName + "' has invalid value. Expected one of: " +
+                                            String.join(", ", enumValues) + ", Got: " + paramValue);
                     }
+                } else if (properties.containsKey(paramName)) {
+                    // Declared without a usable schema: accept the value as is.
+                    continue;
                 } else {
                     validationErrors.add("Unknown parameter: " + paramName);
                 }
@@ -283,15 +266,37 @@ public class MCPTool extends AbstractMCPResource {
     }
 
     /**
+     * Executes the tool in this process. Subclasses that support local execution override this.
+     * <p>
+     * The default implementation delegates to the MCP client when the tool has one, so a tool
+     * marked for local execution without a local implementation still works remotely.
+     * </p>
+     *
      * @param builder The parameters to use for execution
-     * @return
-     * @throws MCPException
+     * @return The result of the execution
+     * @throws MCPException If the tool has no local implementation and no client
      */
     @Override
     protected Object executeLocally(Builder builder) throws MCPException {
-        throw new MCPException("Local execution not implemented for tool: " + name);
+        if (client != null) {
+            try {
+                return client.callTool(name, builder);
+            } catch (java.io.IOException e) {
+                throw new MCPException("Error executing tool remotely: " + name + " - " + e.getMessage(), e);
+            }
+        }
+        throw new MCPException("Local execution not implemented for tool: " + name
+                + ", and it has no MCP client to run it remotely");
     }
 
+    /**
+     * Executes the tool.
+     * <p>
+     * A tool that supports local execution runs {@link #executeLocally(Builder)}; otherwise the
+     * call goes to the MCP client. Local execution is chosen explicitly by the tool's author,
+     * so it takes precedence even when the tool also has a client.
+     * </p>
+     */
     @Override
     public Object execute(Builder builder) throws MCPException {
         try {
@@ -306,7 +311,8 @@ public class MCPTool extends AbstractMCPResource {
                 // Remote execution through MCP client
                 return client.callTool(name, builder);
             } else {
-                throw new MCPException("Local execution not implemented for tool: " + name);
+                throw new MCPException("Local execution not implemented for tool: " + name
+                        + ", and it has no MCP client to run it remotely");
             }
         } catch (MCPException e) {
             throw e; // Re-throw MCPException as is
@@ -327,6 +333,8 @@ public class MCPTool extends AbstractMCPResource {
         private final Method method;
         private final Object toolInstance;
         private final List<ParameterInfo> parameters;
+        /** Java parameter index for each {@code @Argument}, in declaration order. */
+        private final int[] binding;
 
         /**
          * Information about a tool method parameter.
@@ -369,6 +377,12 @@ public class MCPTool extends AbstractMCPResource {
             
             // Generate schema from parameters
             this.schema = SchemaGenerator.generateSchema(this.parameters);
+            this.binding = bindingOrder();
+            if (this.parameters.size() != method.getParameterCount()) {
+                LOGGER.warning("Tool method " + name + " declares " + this.parameters.size()
+                        + " @Argument(s) but " + method.getName() + " takes " + method.getParameterCount()
+                        + " parameter(s); arguments are bound in declaration order");
+            }
         }
 
         public String getName() { return name; }
@@ -377,17 +391,80 @@ public class MCPTool extends AbstractMCPResource {
         public List<ParameterInfo> getParameters() { return parameters; }
 
         public Object execute(Builder parameters) throws MCPException {
-            // Validate parameters against the generated schema
-            MCPTool.validateParameters(parameters, schema, name);
+            return invoke(bind(parameters));
+        }
 
+        /**
+         * Validates the parameters against this method's schema and converts them to Java
+         * arguments, without running the method. A failure here means the call does not match
+         * this method, so another overload may be tried.
+         *
+         * @param parameters The call's parameters
+         * @return The arguments for {@link #invoke(Object[])}
+         * @throws MCPException If the parameters do not match this method
+         */
+        public Object[] bind(Builder parameters) throws MCPException {
+            MCPTool.validateParameters(parameters, schema, name);
+            return convertParametersToArguments(parameters);
+        }
+
+        /**
+         * Runs the method with arguments produced by {@link #bind(Builder)}. A failure here
+         * happened while the tool was running, so the call must not be retried elsewhere.
+         *
+         * @param args The bound arguments
+         * @return The method's result
+         * @throws MCPException If the method throws or cannot be invoked
+         */
+        public Object invoke(Object[] args) throws MCPException {
             try {
-                Object[] args = convertParametersToArguments(parameters);
                 return method.invoke(toolInstance, args);
+            } catch (java.lang.reflect.InvocationTargetException e) {
+                Throwable cause = e.getTargetException() != null ? e.getTargetException() : e;
+                if (cause instanceof MCPException) {
+                    throw (MCPException) cause;
+                }
+                String errorMsg = cause.getMessage() != null ? cause.getMessage() : cause.toString();
+                LOGGER.severe("Error executing tool method " + name + ": " + errorMsg);
+                throw new MCPException("Error executing tool method " + name + ": " + errorMsg, cause);
             } catch (Exception e) {
-                String errorMsg = e.getCause() != null ? e.getCause().getMessage() : e.getMessage();
+                String errorMsg = e.getMessage() != null ? e.getMessage() : e.toString();
                 LOGGER.severe("Error executing tool method " + name + ": " + errorMsg);
                 throw new MCPException("Error executing tool method " + name + ": " + errorMsg, e);
             }
+        }
+
+        /**
+         * Maps each {@code @Argument} to a Java parameter. When the class was compiled with
+         * {@code -parameters} and every argument key names a parameter, arguments are bound by
+         * name, so their declaration order does not matter. Otherwise the i-th {@code @Argument}
+         * is bound to the i-th parameter.
+         */
+        private int[] bindingOrder() {
+            java.lang.reflect.Parameter[] javaParams = method.getParameters();
+            int[] target = new int[parameters.size()];
+            boolean byName = parameters.size() == javaParams.length && javaParams.length > 0;
+            for (java.lang.reflect.Parameter p : javaParams) {
+                byName &= p.isNamePresent();
+            }
+            if (byName) {
+                for (int i = 0; i < parameters.size() && byName; i++) {
+                    target[i] = -1;
+                    for (int j = 0; j < javaParams.length; j++) {
+                        if (javaParams[j].getName().equals(parameters.get(i).getName())) {
+                            target[i] = j;
+                            break;
+                        }
+                    }
+                    byName = target[i] >= 0;
+                }
+            }
+            if (!byName) {
+                for (int i = 0; i < target.length; i++) {
+                    target[i] = i;
+                }
+            }
+            return target;
         }
 
         private Object[] convertParametersToArguments(Builder parameters) throws MCPException {
@@ -400,9 +477,9 @@ public class MCPTool extends AbstractMCPResource {
                 if (value == null && paramInfo.isRequired()) {
                     throw new MCPException("Missing required parameter: " + paramName);
                 }
-                if (i < paramTypes.length) {
-                    Class<?> paramType = paramTypes[i];
-                    args[i] = convertValue(value, paramType);
+                int slot = binding[i];
+                if (slot < paramTypes.length) {
+                    args[slot] = convertValue(value, paramTypes[slot]);
                 }
             }
             return args;

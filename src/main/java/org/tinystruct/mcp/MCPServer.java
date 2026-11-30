@@ -102,29 +102,29 @@ public class MCPServer extends MCPApplication {
             // First try to find the tool method
             List<MCPTool.ToolMethod> methods = toolMethods.get(toolName);
             if (methods != null && !methods.isEmpty()) {
-                Object result = null;
-                boolean executed = false;
-                MCPException lastException = null;
-
+                // Choose the overload whose schema and parameter types accept these arguments.
+                // Only binding failures move on to the next overload: once a method has been
+                // invoked it may have had side effects, so a runtime failure is reported as is.
+                MCPTool.ToolMethod selected = null;
+                Object[] boundArgs = null;
+                MCPException lastBindingFailure = null;
                 for (MCPTool.ToolMethod toolMethod : methods) {
                     try {
-                        // Attempt to execute. The ToolMethod.execute will perform schema validation first.
-                        result = toolMethod.execute(toolParams);
-                        executed = true;
+                        boundArgs = toolMethod.bind(toolParams);
+                        selected = toolMethod;
                         break;
                     } catch (MCPException e) {
-                        lastException = e;
+                        lastBindingFailure = e;
                     }
                 }
 
-                if (executed) {
-                    response.setId(request.getId());
-                    response.setResult(formatToolResult(result));
-                } else if (lastException != null) {
-                    throw lastException;
-                } else {
-                    throw new MCPException("No matching overloaded method found for tool: " + toolName);
+                if (selected == null) {
+                    throw lastBindingFailure != null ? lastBindingFailure
+                            : new MCPException("No matching overloaded method found for tool: " + toolName);
                 }
+                Object result = selected.invoke(boundArgs);
+                response.setId(request.getId());
+                response.setResult(formatToolResult(result));
             } else {
                 // Try to find the tool in the tools map
                 MCPTool tool = tools.get(toolName);

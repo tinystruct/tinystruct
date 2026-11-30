@@ -136,7 +136,7 @@
         <sqlite.version>3.54.1.0</sqlite.version>
         <h2.version>2.5.252</h2.version>
         <postgresql.version>42.7.15</postgresql.version>
-        <mockito.version>5.24.0</mockito.version>
+        <mockito.version>5.25.0</mockito.version>
         <nashorn.version>15.7</nashorn.version>
         <zxing.version>3.5.4</zxing.version>
     </properties>
@@ -208,6 +208,8 @@
                     <compilerArgs>
                         <arg>-Xlint:deprecation</arg>
                         <arg>-Xlint:unchecked</arg>
+                        <!-- Keep parameter names so MCP tool arguments bind by @Argument key -->
+                        <arg>-parameters</arg>
                     </compilerArgs>
                     <source>17</source>
                     <target>17</target>
