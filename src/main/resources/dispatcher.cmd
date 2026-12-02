@@ -35,21 +35,41 @@ if exist "%PROJECT_LIB_JAR%" (
     set "JAR_PATH=%DEFAULT_JAR_FILE%"
 )
 
-@REM Check if JAVA_HOME is set and valid
-if "%JAVA_HOME%" == "" (
-    echo Error: JAVA_HOME not found in your environment. >&2
-    echo Please set the JAVA_HOME variable in your environment to match the location of your Java installation. >&2
-    exit /B 1
+@REM Resolve a JDK: JAVA_HOME, then local %ROOT%\jdk-17, then java on PATH,
+@REM otherwise download Temurin 17 into %ROOT%\jdk-17 (no system changes).
+set "JAVA_CMD="
+if defined JAVA_HOME if exist "%JAVA_HOME%\bin\java.exe" set "JAVA_CMD=%JAVA_HOME%\bin\java.exe"
+if defined JAVA_CMD goto :java_ready
+
+if exist "%ROOT%\jdk-17\bin\java.exe" (
+    set "JAVA_HOME=%ROOT%\jdk-17"
+    set "JAVA_CMD=%ROOT%\jdk-17\bin\java.exe"
+    goto :java_ready
 )
 
-if not exist "%JAVA_HOME%\bin\java.exe" (
-    echo Error: JAVA_HOME is set to an invalid directory. >&2
-    echo JAVA_HOME = "%JAVA_HOME%" >&2
-    echo Please set the JAVA_HOME variable in your environment to match the location of your Java installation. >&2
-    exit /B 1
+if not defined JAVA_HOME (
+    where java >nul 2>&1
+    if not errorlevel 1 (
+        set "JAVA_CMD=java"
+        goto :java_ready
+    )
 )
 
-set "JAVA_CMD=%JAVA_HOME%\bin\java.exe"
+echo JDK not found. Downloading OpenJDK 17 (Temurin) to %ROOT%\jdk-17 ...
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; [Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; $ProgressPreference='SilentlyContinue'; $root=(Resolve-Path '%ROOT%').Path; $tmp=Join-Path $root '.jdk-install'; if(Test-Path $tmp){Remove-Item -Recurse -Force $tmp}; New-Item -ItemType Directory -Path $tmp | Out-Null; $zip=Join-Path $tmp 'jdk.zip'; Invoke-WebRequest -UseBasicParsing -Uri 'https://api.adoptium.net/v3/binary/latest/17/ga/windows/x64/jdk/hotspot/normal/eclipse' -OutFile $zip; Expand-Archive -Path $zip -DestinationPath $tmp -Force; $dir=Get-ChildItem $tmp -Directory | Select-Object -First 1; if(Test-Path (Join-Path $root 'jdk-17')){Remove-Item -Recurse -Force (Join-Path $root 'jdk-17')}; Move-Item $dir.FullName (Join-Path $root 'jdk-17'); Remove-Item -Recurse -Force $tmp"
+if errorlevel 1 (
+    echo Error: automatic JDK installation failed. Please install JDK 17+ and set JAVA_HOME. >&2
+    exit /B 1
+)
+if not exist "%ROOT%\jdk-17\bin\java.exe" (
+    echo Error: JDK installation did not produce a usable java.exe. >&2
+    exit /B 1
+)
+echo OpenJDK 17 installed to %ROOT%\jdk-17
+set "JAVA_HOME=%ROOT%\jdk-17"
+set "JAVA_CMD=%ROOT%\jdk-17\bin\java.exe"
+
+:java_ready
 
 @REM Check if the Maven Wrapper is already available
 if not exist "%ROOT%\mvnw.cmd" (

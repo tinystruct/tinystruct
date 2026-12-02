@@ -1,7 +1,7 @@
 #!/usr/bin/env sh
 
 # ***************************************************************************
-# Copyright  (c) 2025 James Mover Zhou
+# Copyright  (c) 2025 James M. Zhou
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -141,6 +141,73 @@ if [ -z "$JAVA_HOME" ]; then
       export JAVA_HOME
     fi
   fi
+fi
+
+# ---------------------------------------------------------------------------
+# Ensure a JDK is available. If none is found, download Temurin 17 into
+# $ROOT/jdk-17 (no profile or system changes) and use it for this run.
+# ---------------------------------------------------------------------------
+install_local_jdk() {
+  case "`uname -m`" in
+    x86_64|amd64) jdk_arch="x64" ;;
+    aarch64|arm64) jdk_arch="aarch64" ;;
+    *) echo "Error: unsupported CPU architecture for automatic JDK install: `uname -m`" >&2; return 1 ;;
+  esac
+  if $darwin; then jdk_os="mac"; else jdk_os="linux"; fi
+
+  jdk_url="https://api.adoptium.net/v3/binary/latest/17/ga/$jdk_os/$jdk_arch/jdk/hotspot/normal/eclipse"
+  jdk_tmp="$ROOT/.jdk-install.$$"
+  rm -rf "$jdk_tmp"
+  mkdir -p "$jdk_tmp" || return 1
+
+  echo "JDK not found. Downloading OpenJDK 17 (Temurin) to $ROOT/jdk-17 ..."
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL "$jdk_url" -o "$jdk_tmp/jdk.tar.gz" || { rm -rf "$jdk_tmp"; return 1; }
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q "$jdk_url" -O "$jdk_tmp/jdk.tar.gz" || { rm -rf "$jdk_tmp"; return 1; }
+  else
+    echo "Error: curl or wget is required to download the JDK." >&2
+    rm -rf "$jdk_tmp"; return 1
+  fi
+
+  tar -xzf "$jdk_tmp/jdk.tar.gz" -C "$jdk_tmp" || { rm -rf "$jdk_tmp"; return 1; }
+  rm -f "$jdk_tmp/jdk.tar.gz"
+  jdk_dir="$(ls -d "$jdk_tmp"/*/ 2>/dev/null | head -n 1)"
+  if [ -z "$jdk_dir" ]; then rm -rf "$jdk_tmp"; return 1; fi
+
+  rm -rf "$ROOT/jdk-17"
+  mv "${jdk_dir%/}" "$ROOT/jdk-17" || { rm -rf "$jdk_tmp"; return 1; }
+  rm -rf "$jdk_tmp"
+  echo "OpenJDK 17 installed to $ROOT/jdk-17"
+}
+
+local_jdk_home() {
+  if [ -x "$ROOT/jdk-17/bin/java" ]; then
+    echo "$ROOT/jdk-17"
+  elif [ -x "$ROOT/jdk-17/Contents/Home/bin/java" ]; then
+    echo "$ROOT/jdk-17/Contents/Home"
+  fi
+}
+
+jdk_usable=false
+if [ -n "$JAVA_HOME" ] && [ -x "$JAVA_HOME/bin/java" ]; then
+  jdk_usable=true
+elif [ -z "$JAVA_HOME" ] && command -v java >/dev/null 2>&1 && java -version >/dev/null 2>&1; then
+  jdk_usable=true
+fi
+
+if ! $jdk_usable; then
+  JAVA_HOME="`local_jdk_home`"
+  if [ -z "$JAVA_HOME" ]; then
+    install_local_jdk || { echo "Error: automatic JDK installation failed. Please install JDK 17+ and set JAVA_HOME." >&2; exit 1; }
+    JAVA_HOME="`local_jdk_home`"
+  fi
+  if [ -z "$JAVA_HOME" ]; then
+    echo "Error: JDK installation did not produce a usable java executable." >&2
+    exit 1
+  fi
+  export JAVA_HOME
+  JAVACMD=""
 fi
 
 if [ -z "$JAVACMD" ] ; then
