@@ -23,7 +23,9 @@ import org.tinystruct.application.SharedVariables;
 import org.tinystruct.application.Template;
 import org.tinystruct.system.Configuration;
 import org.tinystruct.system.template.variable.DataType;
+import org.tinystruct.system.template.variable.HtmlVariable;
 import org.tinystruct.system.template.variable.Variable;
+import org.tinystruct.system.util.StringUtilities;
 import org.tinystruct.system.util.TextFileLoader;
 
 import java.io.InputStream;
@@ -112,7 +114,10 @@ public class PlainText implements Template {
                 // TODO
             } else {
                 value = variable.getValue().toString();
-                value = value.replaceAll("&", "&amp;");
+                // Escape by default; only HtmlVariable carries trusted markup.
+                if (!(variable instanceof HtmlVariable)) {
+                    value = StringUtilities.htmlSpecialChars(value);
+                }
                 this.text = this.text.replace(v.getKey(), value);
             }
         }

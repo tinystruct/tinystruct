@@ -24,6 +24,7 @@ import org.tinystruct.system.Resource;
 import org.tinystruct.system.cli.CommandLine;
 import org.tinystruct.system.template.DefaultTemplate;
 import org.tinystruct.system.template.PlainText;
+import org.tinystruct.system.template.variable.HtmlVariable;
 import org.tinystruct.system.template.variable.ObjectVariable;
 import org.tinystruct.system.template.variable.StringVariable;
 import org.tinystruct.system.template.variable.Variable;
@@ -383,7 +384,8 @@ public abstract class AbstractApplication implements Application, Cloneable {
      */
     public String setText(String fieldName, Locale locale) {
         String text = this.getProperty(fieldName, locale);
-        Variables.getInstance(locale.toString()).setVariable(new StringVariable(fieldName, text), false);
+        // Resource bundle text is authored by the application, so it is trusted markup.
+        Variables.getInstance(locale.toString()).setVariable(new HtmlVariable(fieldName, text), false);
         return text;
     }
 
@@ -395,7 +397,7 @@ public abstract class AbstractApplication implements Application, Cloneable {
      */
     public String setText(String fieldName) {
         String text = this.getProperty(fieldName);
-        Variables.getInstance(locale.toString()).setVariable(new StringVariable(fieldName, text), false);
+        Variables.getInstance(locale.toString()).setVariable(new HtmlVariable(fieldName, text), false);
         return text;
     }
 
@@ -408,7 +410,15 @@ public abstract class AbstractApplication implements Application, Cloneable {
      */
     public String setText(String fieldName, Object... args) {
         String text = String.format(this.getProperty(fieldName), args);
-        Variables.getInstance(locale.toString()).setVariable(new StringVariable(fieldName, text), true);
+        // The format string is trusted, but the arguments may be user-supplied, so escape the
+        // rendered copy and keep the raw text for the return value.
+        Object[] escaped = new Object[args.length];
+        for (int i = 0; i < args.length; i++) {
+            escaped[i] = args[i] instanceof CharSequence
+                    ? StringUtilities.htmlSpecialChars(args[i].toString()) : args[i];
+        }
+        String safeText = String.format(this.getProperty(fieldName), escaped);
+        Variables.getInstance(locale.toString()).setVariable(new HtmlVariable(fieldName, safeText), true);
         return text;
     }
 

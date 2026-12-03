@@ -504,8 +504,6 @@ public class HttpServer extends AbstractApplication implements Bootstrap {
 
             String query = request.getParameter("q");
             if (query != null) {
-                query = StringUtilities.htmlSpecialChars(query);
-
                 Method method = request.method();
                 Action.Mode mode = Action.Mode.fromName(method.name());
                 Object call = ApplicationManager.call(query, context, mode);
@@ -787,7 +785,12 @@ public class HttpServer extends AbstractApplication implements Bootstrap {
                 }
 
                 // Handle hostname configuration (like HttpRequestHandler)
-                String host = request.headers().get(Header.HOST).toString();
+                String host = String.valueOf(request.headers().get(Header.HOST));
+                // The Host header is client-controlled and ends up in generated links, so accept
+                // only a plain host[:port] value; anything else falls back to localhost.
+                if (!host.matches("[A-Za-z0-9.\\-]+(:\\d{1,5})?|\\[[0-9A-Fa-f:.]+](:\\d{1,5})?")) {
+                    host = "localhost";
+                }
                 String hostName;
                 if ((hostName = this.settings.get("default.hostname")) != null) {
                     if (hostName.length() <= 3) {
@@ -872,7 +875,6 @@ public class HttpServer extends AbstractApplication implements Bootstrap {
          */
         private void handleRequest(String query, Context context, ServerResponse response, Action.Mode mode) throws IOException, ApplicationException {
             // Handle request
-            query = StringUtilities.htmlSpecialChars(query);
             Object message = ApplicationManager.call(query, context, mode);
 
             if (!response.isClosed()) {

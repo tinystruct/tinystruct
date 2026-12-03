@@ -23,7 +23,9 @@ import org.tinystruct.application.SharedVariables;
 import org.tinystruct.application.Template;
 import org.tinystruct.system.Configuration;
 import org.tinystruct.system.template.variable.DataType;
+import org.tinystruct.system.template.variable.HtmlVariable;
 import org.tinystruct.system.template.variable.Variable;
+import org.tinystruct.system.util.StringUtilities;
 import org.tinystruct.system.util.TextFileLoader;
 import org.w3c.dom.Document;
 import org.w3c.dom.Node;
@@ -244,7 +246,11 @@ public class DefaultTemplate implements Template {
             for (Entry<String, Variable<?>> v : sets) {
                 Variable<?> variable = v.getValue();
                 if (variable.getType() != DataType.ARRAY) {
-                    String value = variable.getValue().toString().replace("&", "&amp;");
+                    String value = variable.getValue().toString();
+                    // Escape by default; only HtmlVariable carries trusted markup.
+                    if (!(variable instanceof HtmlVariable)) {
+                        value = StringUtilities.htmlSpecialChars(value);
+                    }
                     this.view = this.view.replace(v.getKey(), value);
                 }
             }
