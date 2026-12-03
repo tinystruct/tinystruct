@@ -43,8 +43,14 @@ public class MemorySessionRepository implements SessionRepository {
         @Override
         public void run() {
             sessions.forEach((sessionId, session) -> {
-                if (session.isExpired()) {
-                    delete(sessionId);
+                try {
+                    if (session.isExpired()) {
+                        delete(sessionId);
+                    }
+                } catch (RuntimeException e) {
+                    // An uncaught exception would cancel the shared Timer thread and stop all eviction.
+                    java.util.logging.Logger.getLogger(MemorySessionRepository.class.getName())
+                            .log(java.util.logging.Level.WARNING, "Session expiry failed for " + sessionId, e);
                 }
             });
         }

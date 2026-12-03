@@ -139,12 +139,55 @@ public class ServerRequest implements Request<HttpExchange, InputStream> {
         return manager.getSession(id, generate);
     }
 
+    /**
+     * Returns the session for this request. A client-supplied {@code JSESSIONID} is honored only
+     * if it is well formed and already exists on the server; otherwise a new server-generated
+     * identifier is used, so a client can never choose its own session id (session fixation).
+     */
     @Override
     public Session getSession() {
-        if (sessionId == null) {
-            sessionId = UUID.randomUUID().toString().replace("-", "").toUpperCase();
+        SessionManager manager = SessionManager.getInstance();
+        Session session = SessionManager.isValidSessionId(sessionId) ? manager.getSession(sessionId, false) : null;
+        if (session == null) {
+            sessionId = SessionManager.newSessionId();
+            session = manager.getSession(sessionId, true);
         }
-        return getSession(sessionId, true);
+        return session;
+    }
+
+    /**
+     * Replaces the current session id with a new one, keeping the session attributes, and sends
+     * the new {@code JSESSIONID} cookie. Call it on privilege change, for example after login.
+     * It must run before the response headers are sent.
+     */
+    @Override
+    public Session regenerateSession() {
+        Session current = getSession();
+        Session fresh = SessionManager.getInstance().regenerateSession(current.getId());
+        sessionId = fresh.getId();
+
+        CookieImpl cookie = new CookieImpl(JSESSIONID);
+        cookie.setValue(sessionId);
+        cookie.setHttpOnly(true);
+        cookie.setSecure(isSecure());
+        cookie.setPath("/");
+        cookie.setMaxAge(-1);
+
+        // Replace, rather than append to, any session cookie already queued on this response.
+        com.sun.net.httpserver.Headers out = exchange.getResponseHeaders();
+        List<String> existing = out.get(Header.SET_COOKIE.name());
+        if (existing != null) {
+            List<String> kept = new ArrayList<>();
+            for (String value : existing) {
+                if (!value.regionMatches(true, 0, JSESSIONID + "=", 0, JSESSIONID.length() + 1)) {
+                    kept.add(value);
+                }
+            }
+            out.remove(Header.SET_COOKIE.name());
+            kept.forEach(v -> out.add(Header.SET_COOKIE.name(), v));
+        }
+        out.add(Header.SET_COOKIE.name(), cookie.toString());
+        return fresh;
     }
 
     @Override

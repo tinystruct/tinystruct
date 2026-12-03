@@ -90,4 +90,9 @@ public class RedisSession implements Session {
     public Map<String, String> snapshot() {
         return commands.hgetall(redisKey);
     }
+
+    @Override
+    public Map<String, Object> getAttributes() {
+        return new java.util.HashMap<>(snapshot());
+    }
 }

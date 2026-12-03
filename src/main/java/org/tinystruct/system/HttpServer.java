@@ -812,9 +812,12 @@ public class HttpServer extends AbstractApplication implements Bootstrap {
                 context.setAttribute(HTTP_RESPONSE, response);
 
                 // Ensure session cookie (JSESSIONID) is set like other servers
+                // The cookie counts only if it carries the id the server is actually using. A
+                // client-supplied id that was rejected (malformed or unknown) is replaced.
                 boolean sessionCookieExists = false;
                 for (Cookie cookie : request.cookies()) {
-                    if (cookie.name().equalsIgnoreCase(Constants.JSESSIONID)) {
+                    if (cookie.name().equalsIgnoreCase(Constants.JSESSIONID)
+                            && context.getId() != null && context.getId().equals(cookie.value())) {
                         sessionCookieExists = true;
                         break;
                     }

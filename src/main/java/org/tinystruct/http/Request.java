@@ -48,6 +48,17 @@ public interface Request<T, I> extends Protocol {
 
     Session getSession();
 
+    /**
+     * Issues a new session identifier for this client, carrying the attributes over, and
+     * invalidates the old one. Call it on privilege change (e.g. login) to prevent session
+     * fixation.
+     *
+     * @return the new session
+     */
+    default Session regenerateSession() {
+        throw new UnsupportedOperationException("Session regeneration is not supported by this request type");
+    }
+
     String getParameter(String name);
 
     /**
