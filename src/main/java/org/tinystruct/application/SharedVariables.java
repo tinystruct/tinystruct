@@ -7,6 +7,10 @@ import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * SharedVariables represents a collection of shared variables used across the application.
+ * <p>
+ * The values are intentionally process-global (keyed only by locale) and visible to every
+ * user and thread, and they are never cleared per request. Store only data that is safe to
+ * show to everyone; use request-scoped {@link Variables} for user-specific data.
  */
 public final class SharedVariables {
     private final static String PREFIX_SHARED_VARIABLE_NAME = "[%";

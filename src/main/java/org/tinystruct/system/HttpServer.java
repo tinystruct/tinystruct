@@ -22,6 +22,7 @@ import org.tinystruct.AbstractApplication;
 import org.tinystruct.ApplicationContext;
 import org.tinystruct.ApplicationException;
 import org.tinystruct.application.Context;
+import org.tinystruct.application.Variables;
 import org.tinystruct.data.component.Builder;
 import org.tinystruct.http.Reforward;
 import org.tinystruct.http.*;
@@ -255,6 +256,17 @@ public class HttpServer extends AbstractApplication implements Bootstrap {
 
         @Override
         public void handle(HttpExchange exchange) throws IOException {
+            // Worker threads are reused across users, so request-scoped template variables must
+            // never survive a request (or be inherited from a previous one).
+            Variables.clear();
+            try {
+                doHandle(exchange);
+            } finally {
+                Variables.clear();
+            }
+        }
+
+        private void doHandle(HttpExchange exchange) throws IOException {
             try {
                 String origin = exchange.getRequestHeaders().getFirst("Origin");
                 // Allow origins: prefer explicit setting, otherwise echo Origin or wildcard

@@ -50,6 +50,14 @@ public class Variables {
     }
 
     /**
+     * Discard all variables held by the current thread. Request entry points must call this
+     * before and after handling a request, because worker threads are reused across users.
+     */
+    public static void clear() {
+        Variables.group.remove();
+    }
+
+    /**
      * Set a variable in the collection, optionally forcing an update.
      *
      * @param variable The variable to set.
