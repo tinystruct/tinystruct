@@ -20,14 +20,43 @@ class ContainerTest {
         container.put("a", stub());
         container.put("b", stub());
         container.put("c", stub());
-        container.get("a"); // "b" is now the least recently used
+        container.get("a"); // order by last use is now b, c, a
         container.put("d", stub());
 
-        assertEquals(3, container.size());
+        // Over capacity: trim to 90% of 3 (= 2), dropping the two least recently used.
+        assertEquals(2, container.size());
         assertFalse(container.containsKey("b"));
-        assertTrue(container.containsKey("a"));
-        assertTrue(container.containsKey("c"));
+        assertFalse(container.containsKey("c"));
+        assertTrue(container.containsKey("a"), "recently used entry must survive");
         assertTrue(container.containsKey("d"));
+    }
+
+    @Test
+    void concurrentGetAndPutNeverFailAndStayBounded() throws Exception {
+        Container container = new Container(500);
+        int threads = 8;
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(threads);
+        java.util.List<java.util.concurrent.Future<?>> futures = new java.util.ArrayList<>();
+        for (int t = 0; t < threads; t++) {
+            final int seed = t;
+            futures.add(pool.submit(() -> {
+                java.util.Random random = new java.util.Random(seed);
+                for (int i = 0; i < 20_000; i++) {
+                    String key = "k" + random.nextInt(5_000);
+                    if (random.nextBoolean()) {
+                        container.put(key, stub());
+                    } else {
+                        container.get(key);
+                    }
+                }
+            }));
+        }
+        for (java.util.concurrent.Future<?> f : futures) {
+            f.get(); // rethrows any exception from eviction, e.g. a broken sort
+        }
+        pool.shutdown();
+        // Racing puts may overshoot while one thread evicts; the next eviction pass corrects it.
+        assertTrue(container.size() <= 500 + threads, "size: " + container.size());
     }
 
     @Test
@@ -36,7 +65,9 @@ class ContainerTest {
         for (int i = 0; i < 10_000; i++) {
             container.put("session" + i + "en_US/app", stub());
         }
-        assertEquals(100, container.size());
+        // Eviction trims to 90% of capacity, so the size stays within (90, 100].
+        assertTrue(container.size() <= 100, "size: " + container.size());
+        assertTrue(container.size() > 90, "size: " + container.size());
     }
 
     @Test
