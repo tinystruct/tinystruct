@@ -21,6 +21,7 @@ import jakarta.activation.MimetypesFileTypeMap;
 import org.tinystruct.AbstractApplication;
 import org.tinystruct.ApplicationContext;
 import org.tinystruct.ApplicationException;
+import org.tinystruct.application.Container;
 import org.tinystruct.application.Context;
 import org.tinystruct.application.Variables;
 import org.tinystruct.data.component.Builder;
@@ -47,7 +48,10 @@ import java.nio.file.Paths;
 import java.text.ParseException;
 import java.text.SimpleDateFormat;
 import java.util.*;
-import java.util.concurrent.Executors;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -58,7 +62,10 @@ import static org.tinystruct.http.Constants.HTTP_HOST;
 public class HttpServer extends AbstractApplication implements Bootstrap {
     private final Logger logger = Logger.getLogger(HttpServer.class.getName());
     private com.sun.net.httpserver.HttpServer server;
-    private boolean started = false;
+    private volatile boolean started = false;
+    private ExecutorService executor;
+    private Thread shutdownHook;
+    private SessionListener sessionListener;
     private Settings settings;
     public static final String HTTP_DATE_FORMAT = "EEE, dd MMM yyyy HH:mm:ss zzz";
     public static final String HTTP_DATE_GMT_TIMEZONE = "GMT";
@@ -142,12 +149,17 @@ public class HttpServer extends AbstractApplication implements Bootstrap {
             // Create HTTP server
             server = com.sun.net.httpserver.HttpServer.create(new InetSocketAddress(webPort), 0);
 
-            // Set thread pool
-            if (serverThreads > 0) {
-                server.setExecutor(Executors.newFixedThreadPool(serverThreads));
-            } else {
-                server.setExecutor(Executors.newCachedThreadPool()); // Use default executor
-            }
+            // Bounded worker pool. An unbounded cached pool lets a burst of connections create a
+            // thread each; here excess work queues, and when the queue is full the accepting
+            // thread runs the task itself, which slows new connections down instead of failing.
+            int maxThreads = serverThreads > 0 ? serverThreads
+                    : Math.max(1, Integer.parseInt(this.settings.getOrDefault("default.server.threads.max", "200")));
+            ThreadPoolExecutor pool = new ThreadPoolExecutor(maxThreads, maxThreads, 60L, TimeUnit.SECONDS,
+                    new LinkedBlockingQueue<>(maxThreads * 8),
+                    new ThreadPoolExecutor.CallerRunsPolicy());
+            pool.allowCoreThreadTimeOut(true);
+            this.executor = pool;
+            server.setExecutor(pool);
 
             // Create context and set handler
             server.createContext("/", new DefaultHttpHandler(this.settings));
@@ -170,11 +182,21 @@ public class HttpServer extends AbstractApplication implements Bootstrap {
             // Keep the server running
             logger.info("Server is running. Press Ctrl+C to stop.");
 
-            // Add shutdown hook
-            Runtime.getRuntime().addShutdownHook(new Thread(() -> {
+            // Add shutdown hook (one per start; removed again in stop())
+            this.shutdownHook = new Thread(() -> {
                 logger.info("Shutting down HTTP server...");
                 stop();
-            }));
+                SSEPushManager.shutdownIfInitialized();
+            });
+            Runtime.getRuntime().addShutdownHook(this.shutdownHook);
+
+            // Drop the per-session application clones when a session ends.
+            this.sessionListener = event -> {
+                if (event.getType() == SessionEvent.Type.DESTROYED && event.getSession() != null) {
+                    Container.getInstance().removeContext(event.getSession().getId());
+                }
+            };
+            SessionManager.getInstance().addListener(this.sessionListener);
 
             // Keep the main thread alive
             while (started) {
@@ -207,6 +229,36 @@ public class HttpServer extends AbstractApplication implements Bootstrap {
             logger.info("Stopping HTTP server...");
             server.stop(2); // Wait up to 2 seconds for existing connections to finish
             started = false;
+
+            if (executor != null) {
+                executor.shutdown();
+                try {
+                    if (!executor.awaitTermination(2, TimeUnit.SECONDS)) {
+                        executor.shutdownNow();
+                    }
+                } catch (InterruptedException e) {
+                    executor.shutdownNow();
+                    Thread.currentThread().interrupt();
+                }
+                executor = null;
+            }
+
+            // Long-lived SSE streams hold their own threads; close them with the server.
+            SSEPushManager.closeAllIfInitialized();
+
+            if (sessionListener != null) {
+                SessionManager.getInstance().removeListener(sessionListener);
+                sessionListener = null;
+            }
+
+            if (shutdownHook != null && Thread.currentThread() != shutdownHook) {
+                try {
+                    Runtime.getRuntime().removeShutdownHook(shutdownHook);
+                } catch (IllegalStateException ignored) {
+                    // JVM is already shutting down.
+                }
+            }
+            shutdownHook = null;
             logger.info("HTTP server stopped");
         }
     }
@@ -341,6 +393,25 @@ public class HttpServer extends AbstractApplication implements Bootstrap {
                     }
                 }
 
+                // Enforce the body-size limit: reject a declared oversize body up front, and cap
+                // the stream so chunked bodies without a Content-Length are bounded too.
+                long maxContentLength = maxContentLength();
+                String declaredLength = exchange.getRequestHeaders().getFirst(Header.CONTENT_LENGTH.name());
+                if (declaredLength != null) {
+                    long declared;
+                    try {
+                        declared = Long.parseLong(declaredLength.trim());
+                    } catch (NumberFormatException e) {
+                        sendErrorResponse(exchange, 400, "Bad Request: invalid Content-Length.");
+                        return;
+                    }
+                    if (declared > maxContentLength) {
+                        sendErrorResponse(exchange, 413, "Request body too large.");
+                        return;
+                    }
+                }
+                exchange.setStreams(new LimitedInputStream(exchange.getRequestBody(), maxContentLength), null);
+
                 // Create tinystruct Request and Response wrappers
                 ServerRequest request = new ServerRequest(exchange);
                 ServerResponse response = new ServerResponse(exchange);
@@ -368,6 +439,10 @@ public class HttpServer extends AbstractApplication implements Bootstrap {
                 // Process the request using tinystruct's DefaultHandler logic
                 processRequest(request, response, context);
             } catch (ApplicationException e) {
+                if (isTooLarge(e)) {
+                    sendErrorResponse(exchange, 413, "Request body too large.");
+                    return;
+                }
                 logger.log(Level.SEVERE, e.getMessage(), e);
                 // If it's a closed stream exception, we shouldn't attempt to write an error back.
                 if (e.getCause() instanceof IOException && e.getCause().getClass().getName().contains("StreamClosedException")) {
@@ -384,6 +459,10 @@ public class HttpServer extends AbstractApplication implements Bootstrap {
                 } catch (Exception ignored) {
                 }
             } catch (Exception e) {
+                if (isTooLarge(e)) {
+                    sendErrorResponse(exchange, 413, "Request body too large.");
+                    return;
+                }
                 logger.log(Level.SEVERE, e.getMessage(), e);
                 // If it's a closed stream exception, we shouldn't attempt to write an error back.
                 if (e instanceof IOException && e.getClass().getName().contains("StreamClosedException")) {
@@ -400,6 +479,23 @@ public class HttpServer extends AbstractApplication implements Bootstrap {
                 // Try to send error only if headers haven't been committed yet
                 sendErrorResponse(exchange, 500, errorMessage);
             }
+        }
+
+        private long maxContentLength() {
+            try {
+                return Long.parseLong(settings.getOrDefault("default.http.max_content_length", "4194304").trim());
+            } catch (NumberFormatException e) {
+                return 4194304L;
+            }
+        }
+
+        private boolean isTooLarge(Throwable t) {
+            for (int depth = 0; t != null && depth < 10; depth++, t = t.getCause()) {
+                if (t instanceof RequestTooLargeException) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         private String getAllowOrigin(String origin) {

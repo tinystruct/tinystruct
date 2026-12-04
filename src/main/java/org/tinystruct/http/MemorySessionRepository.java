@@ -1,5 +1,6 @@
 package org.tinystruct.http;
 
+import org.tinystruct.ApplicationRuntimeException;
 import org.tinystruct.system.scheduling.Scheduler;
 import org.tinystruct.system.scheduling.TimeIterator;
 
@@ -47,7 +48,7 @@ public class MemorySessionRepository implements SessionRepository {
                     if (session.isExpired()) {
                         delete(sessionId);
                     }
-                } catch (RuntimeException e) {
+                } catch (ApplicationRuntimeException e) {
                     // An uncaught exception would cancel the shared Timer thread and stop all eviction.
                     java.util.logging.Logger.getLogger(MemorySessionRepository.class.getName())
                             .log(java.util.logging.Level.WARNING, "Session expiry failed for " + sessionId, e);

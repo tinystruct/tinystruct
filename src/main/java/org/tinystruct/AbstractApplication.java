@@ -20,6 +20,7 @@ import org.tinystruct.system.AnnotationProcessor;
 import org.tinystruct.system.ApplicationManager;
 import org.tinystruct.system.annotation.Action.Mode;
 import org.tinystruct.system.Configuration;
+import org.tinystruct.system.Language;
 import org.tinystruct.system.Resource;
 import org.tinystruct.system.cli.CommandLine;
 import org.tinystruct.system.template.DefaultTemplate;
@@ -155,12 +156,12 @@ public abstract class AbstractApplication implements Application, Cloneable {
     @Override
     public void init(Context context) {
         this.setContext(context);
-        String language = context.getAttribute(LANGUAGE) != null ? context.getAttribute(LANGUAGE).toString()
-                : config.get(DEFAULT_LANGUAGE);
+        String language = resolveLanguage(context);
         // Unique key for the instance based on context, language, and name
         String key = context.getId() + language + File.separatorChar + this.getName();
 
-        if (!CONTAINER.containsKey(key)) {
+        Application existing = CONTAINER.get(key);
+        if (existing == null) {
             try {
                 // Clone the current instance and set the locale
                 Application clone = (Application) this.clone();
@@ -173,8 +174,26 @@ public abstract class AbstractApplication implements Application, Cloneable {
             }
         } else {
             // If the instance already exists in the container, update its locale
-            CONTAINER.get(key).setContext(context).setLocale(language);
+            existing.setContext(context).setLocale(language);
         }
+    }
+
+    /**
+     * Returns the language for a context. A language taken from the context must be one the
+     * framework supports, otherwise the default is used, so clients cannot mint arbitrary
+     * container keys.
+     */
+    private String resolveLanguage(Context context) {
+        Object requested = context.getAttribute(LANGUAGE);
+        if (requested != null) {
+            // Return the canonical spelling so letter-case variants share one key.
+            for (Language language : Language.values()) {
+                if (language.name().equalsIgnoreCase(requested.toString())) {
+                    return language.name();
+                }
+            }
+        }
+        return config.get(DEFAULT_LANGUAGE);
     }
 
     /**
@@ -185,8 +204,7 @@ public abstract class AbstractApplication implements Application, Cloneable {
      */
     @Override
     public Application getInstance(Context context) {
-        String language = context.getAttribute(LANGUAGE) != null ? context.getAttribute(LANGUAGE).toString()
-                : config.get(DEFAULT_LANGUAGE);
+        String language = resolveLanguage(context);
 
         // Retrieve the instance from the container based on context, language, and name
         return CONTAINER.get(context.getId() + language + File.separatorChar + this.getName());

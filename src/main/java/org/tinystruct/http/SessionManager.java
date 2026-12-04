@@ -111,6 +111,15 @@ public final class SessionManager implements Monitor<SessionListener> {
         this.listeners.add(listener);
     }
 
+    /**
+     * Removes a listener added with {@link #addListener}.
+     *
+     * @param listener the listener to remove
+     */
+    public void removeListener(SessionListener listener) {
+        this.listeners.remove(listener);
+    }
+
     static final class SingletonHolder {
         static final SessionManager manager = new SessionManager();
     }

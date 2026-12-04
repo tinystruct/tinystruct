@@ -187,6 +187,34 @@ public class HttpServerHttpModeTest {
     }
 
     @Test
+    public void testOversizedBodyIsRejectedWith413() throws Exception {
+        // Declare a 5 MiB body (default limit is 4 MiB) but send none: the server must answer
+        // 413 from the header alone, without waiting for or buffering the body.
+        try (Socket socket = new Socket("localhost", TEST_PORT)) {
+            socket.setSoTimeout(10000);
+            socket.getOutputStream().write(("POST /?q=api/users HTTP/1.1\r\nHost: localhost:" + TEST_PORT
+                    + "\r\nContent-Length: " + (5 * 1024 * 1024) + "\r\nConnection: close\r\n\r\n").getBytes());
+            socket.getOutputStream().flush();
+            String statusLine = new java.io.BufferedReader(new java.io.InputStreamReader(socket.getInputStream())).readLine();
+            assertNotNull(statusLine);
+            assertTrue(statusLine.contains(" 413"), statusLine);
+        }
+    }
+
+    @Test
+    public void testForgedSessionCookieIsReplaced() throws Exception {
+        java.net.http.HttpClient client = java.net.http.HttpClient.newHttpClient();
+        String forged = "0123456789ABCDEF0123456789ABCDEF";
+        java.net.http.HttpResponse<String> response = client.send(
+                java.net.http.HttpRequest.newBuilder(URI.create(BASE_URL + "/?q=api/ping"))
+                        .header("Cookie", "JSESSIONID=" + forged).GET().build(),
+                java.net.http.HttpResponse.BodyHandlers.ofString());
+        String setCookie = String.join(";", response.headers().allValues("Set-Cookie"));
+        assertTrue(setCookie.contains("JSESSIONID="), "server must issue its own session cookie: " + setCookie);
+        assertFalse(setCookie.contains(forged), "client-chosen id must not be adopted: " + setCookie);
+    }
+
+    @Test
     public void testHttpMethodExtractionFromRequest() {
         // Test that HTTP method can be extracted from Method enum
         org.tinystruct.http.Method getMethod = org.tinystruct.http.Method.GET;

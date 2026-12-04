@@ -49,6 +49,10 @@ public class SSEPushManager {
     // Identifier for push management, useful for distinguishing clients
     private final AtomicReference<String> identifier = new AtomicReference<>("");
 
+    /** Every manager created in this JVM (the base singleton and subclasses such as MCP's). */
+    private static final Set<SSEPushManager> INSTANCES = ConcurrentHashMap.newKeySet();
+    private static final byte[] KEEPALIVE = ": keepalive\n\n".getBytes(StandardCharsets.UTF_8);
+
     private static final class Holder {
         private static final SSEPushManager INSTANCE = new SSEPushManager();
     }
@@ -59,7 +63,12 @@ public class SSEPushManager {
      */
     protected SSEPushManager() {
         this.isNetty = isNettyEnvironment();
-        this.executor = isNetty ? null : Executors.newCachedThreadPool();
+        this.executor = isNetty ? null : Executors.newCachedThreadPool(r -> {
+            // Daemon threads so open SSE streams never keep the JVM alive.
+            Thread t = new Thread(r, "sse-client");
+            t.setDaemon(true);
+            return t;
+        });
         // Start watchdog: check every 30 s for stale connections
         this.watchdog = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "sse-watchdog");
@@ -67,6 +76,7 @@ public class SSEPushManager {
             return t;
         });
         this.watchdog.scheduleAtFixedRate(this::checkStaleConnections, 30, 30, TimeUnit.SECONDS);
+        INSTANCES.add(this);
         logger.info("SSEPushManager initialized");
     }
 
@@ -85,9 +95,53 @@ public class SSEPushManager {
      * an otherwise unused manager just to stop it.
      */
     public static void shutdownIfInitialized() {
-        if (Holder.class.getDeclaredFields()[0].trySetAccessible()) {
-            // Kept as a compatibility-safe no-op fallback; use the holder's
-            // initialization check below instead of calling getInstance().
+        for (SSEPushManager manager : INSTANCES) {
+            manager.shutdown();
+        }
+        INSTANCES.clear();
+    }
+
+    /**
+     * Calls {@link #closeAll()} on every manager that exists, without creating any.
+     */
+    public static void closeAllIfInitialized() {
+        for (SSEPushManager manager : INSTANCES) {
+            manager.closeAll();
+        }
+    }
+
+    /**
+     * Closes every connected client and forgets them, but keeps the manager usable. Call it when
+     * the HTTP server stops; use {@link #shutdown()} only when the process is ending.
+     */
+    public void closeAll() {
+        for (String key : new ArrayList<>(clients.keySet())) {
+            Object clientObj = clients.remove(key);
+            registrationTimes.remove(key);
+            closeQuietly(clientObj);
+        }
+    }
+
+    private void closeQuietly(Object clientObj) {
+        try {
+            if (clientObj instanceof SSEClient) {
+                ((SSEClient) clientObj).close();
+            } else if (clientObj instanceof Response) {
+                ((Response) clientObj).close();
+            }
+        } catch (Exception e) {
+            logger.log(Level.FINE, "Error closing SSE client: " + e.getMessage());
+        }
+    }
+
+    /**
+     * Removes a client and its registration time without closing it (it is already gone).
+     * With a non-null {@code expected}, removes only if that exact client is still registered.
+     */
+    private void dropClient(String key, Object expected) {
+        boolean removed = expected == null ? clients.remove(key) != null : clients.remove(key, expected);
+        if (removed) {
+            registrationTimes.remove(key);
         }
     }
 
@@ -161,6 +215,8 @@ public class SSEPushManager {
                 }
                 isNew.set(true);
                 SSEClient c = (messageQueue != null) ? new SSEClient(out, messageQueue) : new SSEClient(out);
+                // When the stream ends for any reason, deregister exactly this client.
+                c.setOnTerminate(() -> dropClient(finalSessionId, c));
                 executor.submit(c);
                 return c;
             });
@@ -199,11 +255,11 @@ public class SSEPushManager {
                     logger.fine("Pushed message to Netty client: " + sessionId);
                 } catch (Exception e) {
                     logger.log(Level.WARNING, "Failed to push message to Netty client " + sessionId + ": " + e.getMessage());
-                    clients.remove(sessionId, out);
+                    dropClient(sessionId, out);
                 }
             } else {
                 // Clean up inactive client
-                clients.remove(sessionId);
+                dropClient(sessionId, null);
             }
         } else {
             // Servlet/Tomcat: use original queue-based approach
@@ -213,7 +269,9 @@ public class SSEPushManager {
                 logger.fine("Pushed message to client: " + sessionId);
             } else {
                 // Clean up inactive client
-                clients.remove(sessionId, client);
+                if (client != null) {
+                    dropClient(sessionId, client);
+                }
             }
         }
     }
@@ -257,7 +315,7 @@ public class SSEPushManager {
 
         // Safe removal after iteration is complete
         for (String key : staleKeys) {
-            clients.remove(key);
+            dropClient(key, null);
         }
     }
 
@@ -362,7 +420,22 @@ public class SSEPushManager {
      * Also cleans up clients that are no longer active.
      */
     private void checkStaleConnections() {
-        if (isNetty || isShutdown.get()) return;
+        if (isShutdown.get()) return;
+        if (isNetty) {
+            // Netty responses expose no closed flag, so probe each one with a keepalive
+            // comment; a failed write means the peer is gone.
+            clients.forEach((sessionId, clientObj) -> {
+                if (!(clientObj instanceof Response)) return;
+                try {
+                    ((Response) clientObj).writeAndFlush(KEEPALIVE);
+                } catch (Exception e) {
+                    dropClient(sessionId, clientObj);
+                    closeQuietly(clientObj);
+                    logger.info("SSEPushManager watchdog: removed dead Netty client '" + sessionId + "'");
+                }
+            });
+            return;
+        }
         long now = System.currentTimeMillis();
         long staleMs = STALE_THRESHOLD_SEC * 1000L;
         List<String> staleKeys = new ArrayList<>();
@@ -384,8 +457,7 @@ public class SSEPushManager {
         });
         // Remove inactive clients discovered during scan
         for (String key : staleKeys) {
-            clients.remove(key);
-            registrationTimes.remove(key);
+            dropClient(key, null);
             logger.info("SSEPushManager watchdog: removed inactive client '" + key + "'");
         }
     }

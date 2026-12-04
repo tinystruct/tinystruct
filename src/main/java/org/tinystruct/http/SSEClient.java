@@ -35,6 +35,7 @@ public class SSEClient implements Runnable {
     private volatile boolean active = true;
     private static final Logger logger = Logger.getLogger(SSEClient.class.getName());
     private volatile Thread workerThread;
+    private volatile Runnable onTerminate;
     /** Epoch-ms timestamp of the last successful write (message or heartbeat). */
     private final AtomicLong lastActivityTime = new AtomicLong(System.currentTimeMillis());
 
@@ -141,7 +142,34 @@ public class SSEClient implements Runnable {
                 logger.severe("Unexpected error in SSE client: " + message);
                 throw new ApplicationRuntimeException(message, e);
             }
+        } finally {
+            // However the loop ended (disconnect, error, interrupt, close), release the
+            // connection and let the manager forget this client.
+            this.active = false;
+            try {
+                out.close();
+            } catch (Exception ignored) {
+                // Already closed or broken; nothing left to release.
+            }
+            Runnable callback = this.onTerminate;
+            if (callback != null) {
+                try {
+                    callback.run();
+                } catch (RuntimeException e) {
+                    logger.fine("SSE termination callback failed: " + e.getMessage());
+                }
+            }
         }
+    }
+
+    /**
+     * Registers a callback that runs once when this client's loop ends, whatever the reason.
+     * {@link SSEPushManager} uses it to deregister the client.
+     *
+     * @param onTerminate the callback, or null
+     */
+    public void setOnTerminate(Runnable onTerminate) {
+        this.onTerminate = onTerminate;
     }
 
     /**

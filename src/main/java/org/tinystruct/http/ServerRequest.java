@@ -222,6 +222,9 @@ public class ServerRequest implements Request<HttpExchange, InputStream> {
                 try (InputStream is = exchange.getRequestBody()) {
                     byte[] bytes = is.readAllBytes();
                     body = new String(bytes, StandardCharsets.UTF_8);
+                } catch (RequestTooLargeException e) {
+                    // Surface as 413 instead of silently truncating the body.
+                    throw new java.io.UncheckedIOException(e);
                 } catch (IOException e) {
                     body = "";
                 }
