@@ -87,7 +87,8 @@
          } else {
              this.sqlBuilder.append(" WHERE ");
          }
-         this.sqlBuilder.append(condition.toLowerCase());
+         // Appended verbatim: lowercasing corrupted string literals and quoted identifiers.
+         this.sqlBuilder.append(condition);
      }
 
      /**
@@ -101,7 +102,7 @@
          if (orders == null || orders.trim().isEmpty()) {
              throw new IllegalArgumentException("Order clause must not be null or empty.");
          }
-         this.orders = " ORDER BY " + orders.toLowerCase();
+         this.orders = " ORDER BY " + orders;
          this.sqlBuilder.append(this.orders);
          return this;
      }

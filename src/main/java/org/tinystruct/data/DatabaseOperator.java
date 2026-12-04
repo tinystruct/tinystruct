@@ -6,6 +6,8 @@ import org.tinystruct.data.tools.SQLInjectionDetector;
 
 import java.io.Closeable;
 import java.sql.*;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -21,6 +23,11 @@ public class DatabaseOperator implements Closeable {
     Connection connection;
     PreparedStatement preparedStatement;
     private ResultSet resultSet;
+    // Every statement this operator creates; all are closed in close(). Callers often execute a
+    // returned statement directly (ps.executeUpdate()) and never close it.
+    private final List<Statement> statements = new ArrayList<>();
+    // Catalog to restore before a pooled connection is returned, when this operator changed it.
+    private String originalCatalog;
 
     /**
      * Default constructor to create a DatabaseOperator and obtain a connection from the ConnectionManager.
@@ -44,6 +51,14 @@ public class DatabaseOperator implements Closeable {
     public DatabaseOperator(String database) throws ApplicationException {
         this();
         if (connection != null) {
+            try {
+                String current = connection.getCatalog();
+                if (current != null && !current.equals(database)) {
+                    originalCatalog = current;
+                }
+            } catch (SQLException e) {
+                throw new ApplicationException(e.getMessage(), e);
+            }
             setCatalog(database);
         }
     }
@@ -56,6 +71,7 @@ public class DatabaseOperator implements Closeable {
     public DatabaseOperator(Connection connection) {
         manager = null;
         this.connection = connection;
+        injectionCheckEnabled = true;
         inTransaction = false;
         currentSavepoint = null;
     }
@@ -142,6 +158,7 @@ public class DatabaseOperator implements Closeable {
                 SQLInjectionDetector.checkForUnsafeSQL(sql);
 
             PreparedStatement preparedStatement = connection.prepareStatement(sql);
+            statements.add(preparedStatement);
             // Setting parameters if provided
             for (int n = 0; n < parameters.length; n++) {
                 if (parameters[n] == null) {
@@ -167,6 +184,7 @@ public class DatabaseOperator implements Closeable {
     public ResultSet executeQuery(PreparedStatement statement) throws ApplicationException {
         closeResultSet(); // Close previous result set if exists
 
+        SQLException lastFailure = null;
         for (int retry = 0; retry < MAX_RETRIES; retry++) {
             try {
                 if (logger.isLoggable(Level.INFO)) {
@@ -174,6 +192,7 @@ public class DatabaseOperator implements Closeable {
                 }
                 return resultSet = statement.executeQuery(); // Return execution result if successful
             } catch (SQLException e) {
+                lastFailure = e;
                 handleSQLException(e, statement);
             }
 
@@ -187,7 +206,7 @@ public class DatabaseOperator implements Closeable {
             }
         }
 
-        throw new ApplicationException("Max retries exceeded for execute");
+        throw new ApplicationException("Max retries exceeded for execute", lastFailure);
     }
 
     /**
@@ -312,13 +331,11 @@ public class DatabaseOperator implements Closeable {
             int resultSetType = scrollable ? ResultSet.TYPE_SCROLL_INSENSITIVE : ResultSet.TYPE_FORWARD_ONLY;
             int resultSetConcurrency = ResultSet.CONCUR_READ_ONLY;
 
-            if (returnGeneratedKeys) {
-                return connection.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS);
-            } else {
-                return connection.prepareStatement(sql,
-                        resultSetType,
-                        resultSetConcurrency);
-            }
+            PreparedStatement statement = returnGeneratedKeys
+                    ? connection.prepareStatement(sql, Statement.RETURN_GENERATED_KEYS)
+                    : connection.prepareStatement(sql, resultSetType, resultSetConcurrency);
+            statements.add(statement);
+            return statement;
         } catch (SQLException e) {
             throw new ApplicationException(e.getMessage(), e);
         }
@@ -392,9 +409,27 @@ public class DatabaseOperator implements Closeable {
     @Override
     public void close() {
         closeResultSet();
+        for (Statement statement : statements) {
+            try {
+                statement.close(); // closing an already-closed statement is a no-op
+            } catch (SQLException e) {
+                logger.warning("Error closing statement: " + e.getMessage());
+            }
+        }
+        statements.clear();
         try {
             if (preparedStatement != null) {
                 preparedStatement.close();
+            }
+
+            // Restore the catalog so the next borrower of a pooled connection does not inherit it.
+            if (originalCatalog != null && connection != null && !connection.isClosed()) {
+                try {
+                    connection.setCatalog(originalCatalog);
+                } catch (SQLException ex) {
+                    logger.warning("Error restoring catalog: " + ex.getMessage());
+                }
+                originalCatalog = null;
             }
 
             // If there's an active transaction, roll it back before closing
@@ -432,7 +467,7 @@ public class DatabaseOperator implements Closeable {
      * @throws ApplicationException If an error occurs while handling the exception.
      */
     void handleSQLException(SQLException e, PreparedStatement statement) throws ApplicationException {
-        if (e.getSQLState().equals(SQL_STATE_COMMUNICATION_LINK_FAILURE)) {
+        if (SQL_STATE_COMMUNICATION_LINK_FAILURE.equals(e.getSQLState())) {
             closeResultSet(); // Close the current result set
             if (manager != null) {
                 manager.clear();

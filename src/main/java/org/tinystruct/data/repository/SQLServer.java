@@ -22,7 +22,7 @@ import org.tinystruct.data.component.*;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.text.SimpleDateFormat;
+import java.sql.Timestamp;
 import java.util.ArrayList;
 import java.util.Enumeration;
 import java.util.List;
@@ -32,77 +32,19 @@ public class SQLServer extends AbstractDataRepository {
     public SQLServer() {
     }
 
+    /**
+     * Append a record with a parameterized INSERT. Values are always bound, never embedded in
+     * the SQL text.
+     */
     @Override
-    public boolean append(Field ready_fields, String table)
-            throws ApplicationException {
-        StringBuilder keys = new StringBuilder();
-        StringBuilder dataKeys = new StringBuilder();
-        StringBuilder values = new StringBuilder();
-        StringBuilder parameters = new StringBuilder();
-        String dot = ",";
-        String currentProperty;
-        FieldInfo currentField;
-
-        for (Enumeration<String> _field = ready_fields.keys(); _field
-                .hasMoreElements();) {
-            currentProperty = _field.nextElement();
-            currentField = ready_fields.get(currentProperty);
-
-            if (currentField.autoIncrement()) {
-                continue;
-            }
-
-            if ("int".equalsIgnoreCase(currentField.getType().getRealType())
-                    || currentField.getType() == FieldType.TEXT
-                    || currentField.getType() == FieldType.BIT
-                    || currentField.getType() == FieldType.DATE
-                    || currentField.getType() == FieldType.DATETIME) {
-                parameters.append("@").append(currentField.getName()).append(" ").append(currentField.getTypeName())
-                        .append(dot);
-
-                if (currentField.getType() == FieldType.TEXT) {
-                    values.append("'").append(currentField.stringValue().replaceAll("'", "''")).append("'").append(dot);
-                } else if (currentField.getType() == FieldType.DATE
-                        || currentField.getType() == FieldType.DATETIME) {
-                    SimpleDateFormat format = new SimpleDateFormat(
-                            "yyyy-MM-dd HH:mm:ss");
-                    values.append("'").append(format.format(currentField.value())).append("'").append(dot);
-                } else if (currentField.getType() == FieldType.BIT) {
-                    // 对null未作处理，考虑后面要进行处理
-                    if (currentField.value() != null)
-                        values.append("true".equals(
-                                currentField.value().toString()) ? 1 : 0).append(dot);
-                    else
-                        values.append("0").append(dot);
-                } else
-                    values.append(currentField.value()).append(dot);
-            } else {
-                parameters.append("@").append(currentField.getName()).append(" ").append(currentField.getTypeName())
-                        .append("(").append(currentField.getLength()).append(")").append(dot);
-                values.append("'").append(currentField.stringValue().replaceAll("'", "''")).append("'").append(dot);
-            }
-
-            dataKeys.append(currentField.getColumnName()).append(dot);
-            keys.append("@").append(currentField.getName()).append(dot);
-        }
-
-        dataKeys = new StringBuilder(dataKeys.substring(0, dataKeys.length() - 1));
-        keys = new StringBuilder(keys.substring(0, keys.length() - 1));
-        values = new StringBuilder(values.substring(0, values.length() - 1));
-        parameters = new StringBuilder(parameters.substring(0, parameters.length() - 1));
-
-        table = table.replaceAll("\\[", "").replaceAll("\\]", "");
-        String SQL = "if not exists (select * from dbo.sysobjects where id = object_id(N'[dbo].["
-                + table
-                + "_APPEND]') and OBJECTPROPERTY(id, N'IsProcedure') = 1)"
-                + "BEGIN exec('CREATE PROCEDURE [dbo].[" + table + "_APPEND] "
-                + parameters + " AS INSERT INTO [" + table + "](" + dataKeys
-                + ") VALUES(" + keys + ")')"
-                + " {call " + table + "_APPEND(" + values + ")} END"
-                + " else {call " + table + "_APPEND(" + values + ")}";
-
+    public boolean append(Field ready_fields, String table) throws ApplicationException {
+        List<FieldInfo> columns = insertColumns(ready_fields);
         try (DatabaseOperator operator = new DatabaseOperator()) {
-            return operator.update(SQL) > 0;
+            PreparedStatement ps = operator.createPreparedStatement(insertSql(table, columns), false);
+            bind(ps, columns);
+            return operator.executeUpdate(ps) > 0;
+        } catch (SQLException e) {
+            throw new ApplicationException("Error appending record: " + e.getMessage(), e);
         }
     }
 
@@ -110,7 +52,7 @@ public class SQLServer extends AbstractDataRepository {
      * Append a new record to the database and return the generated ID.
      * <p>
      * If a field's "generate" property is set to true, its value will be used as
-     * the returned ID.
+     * the returned ID. Otherwise the identity value is read from the driver's generated keys.
      * </p>
      *
      * @param ready_fields the fields ready for insertion.
@@ -120,98 +62,83 @@ public class SQLServer extends AbstractDataRepository {
      */
     @Override
     public Object appendAndGetId(Field ready_fields, String table) throws ApplicationException {
-        StringBuilder keys = new StringBuilder();
-        StringBuilder dataKeys = new StringBuilder();
-        StringBuilder values = new StringBuilder();
-        StringBuilder parameters = new StringBuilder();
-        String dot = ",";
-        String currentProperty;
-        FieldInfo currentField;
-
-        Object Id = null;
-        for (Enumeration<String> _field = ready_fields.keys(); _field.hasMoreElements();) {
-            currentProperty = _field.nextElement();
-            currentField = ready_fields.get(currentProperty);
-
-            if (currentField.autoIncrement()) {
-                continue;
+        List<FieldInfo> columns = insertColumns(ready_fields);
+        Object id = null;
+        for (FieldInfo field : columns) {
+            if (field.isGenerate()) {
+                id = field.value();
+                break;
             }
-
-            if (Id == null && currentField.isGenerate()) {
-                Id = currentField.value();
-            }
-
-            if ("int".equalsIgnoreCase(currentField.getType().getRealType())
-                    || currentField.getType() == FieldType.TEXT
-                    || currentField.getType() == FieldType.BIT
-                    || currentField.getType() == FieldType.DATE
-                    || currentField.getType() == FieldType.DATETIME) {
-                parameters.append("@").append(currentField.getName()).append(" ").append(currentField.getTypeName())
-                        .append(dot);
-
-                if (currentField.getType() == FieldType.TEXT) {
-                    values.append("'").append(currentField.stringValue().replaceAll("'", "''")).append("'").append(dot);
-                } else if (currentField.getType() == FieldType.DATE
-                        || currentField.getType() == FieldType.DATETIME) {
-                    SimpleDateFormat format = new SimpleDateFormat(
-                            "yyyy-MM-dd HH:mm:ss");
-                    values.append("'").append(format.format(currentField.value())).append("'").append(dot);
-                } else if (currentField.getType() == FieldType.BIT) {
-                    // 对null未作处理，考虑后面要进行处理
-                    if (currentField.value() != null)
-                        values.append("true".equals(
-                                currentField.value().toString()) ? 1 : 0).append(dot);
-                    else
-                        values.append("0").append(dot);
-                } else
-                    values.append(currentField.value()).append(dot);
-            } else {
-                parameters.append("@").append(currentField.getName()).append(" ").append(currentField.getTypeName())
-                        .append("(").append(currentField.getLength()).append(")").append(dot);
-                values.append("'").append(currentField.stringValue().replaceAll("'", "''")).append("'").append(dot);
-            }
-
-            dataKeys.append(currentField.getColumnName()).append(dot);
-            keys.append("@").append(currentField.getName()).append(dot);
         }
 
-        dataKeys = new StringBuilder(dataKeys.substring(0, dataKeys.length() - 1));
-        keys = new StringBuilder(keys.substring(0, keys.length() - 1));
-        values = new StringBuilder(values.substring(0, values.length() - 1));
-        parameters = new StringBuilder(parameters.substring(0, parameters.length() - 1));
-
-        table = table.replaceAll("\\[", "").replaceAll("\\]", "");
-
-        // For SQL Server, we need to modify the stored procedure to return the
-        // generated ID
-        String SQL = "if not exists (select * from dbo.sysobjects where id = object_id(N'[dbo].["
-                + table
-                + "_APPEND_GET_ID]') and OBJECTPROPERTY(id, N'IsProcedure') = 1)"
-                + "BEGIN exec('CREATE PROCEDURE [dbo].[" + table + "_APPEND_GET_ID] "
-                + parameters + " AS BEGIN INSERT INTO [" + table + "](" + dataKeys
-                + ") VALUES(" + keys + "); SELECT SCOPE_IDENTITY() AS ID; END')"
-                + " DECLARE @OutputID INT; EXEC @OutputID = [" + table + "_APPEND_GET_ID] " + values
-                + "; SELECT @OutputID AS ID; END"
-                + " else BEGIN DECLARE @OutputID INT; EXEC @OutputID = [" + table + "_APPEND_GET_ID] " + values
-                + "; SELECT @OutputID AS ID; END";
-
         try (DatabaseOperator operator = new DatabaseOperator()) {
-            if (Id == null) {
-                // Execute the SQL and get the result set
-                ResultSet resultSet = operator.query(SQL);
-                if (resultSet != null && resultSet.next()) {
-                    return resultSet.getObject("ID");
-                }
-                return null;
-            } else {
-                operator.execute(SQL);
-                return Id;
+            PreparedStatement ps = operator.createPreparedStatement(insertSql(table, columns), false, id == null);
+            bind(ps, columns);
+            if (id == null) {
+                return operator.executeUpdateAndGetGeneratedId(ps);
             }
+            operator.executeUpdate(ps);
+            return id;
         } catch (SQLException e) {
             throw new ApplicationException("Error appending record and getting ID: " + e.getMessage(), e);
         }
     }
 
+    /** Fields to insert, in order, skipping auto-increment columns. */
+    static List<FieldInfo> insertColumns(Field ready_fields) {
+        List<FieldInfo> columns = new ArrayList<>();
+        for (Enumeration<String> keys = ready_fields.keys(); keys.hasMoreElements(); ) {
+            FieldInfo field = ready_fields.get(keys.nextElement());
+            if (!field.autoIncrement()) {
+                columns.add(field);
+            }
+        }
+        return columns;
+    }
+
+    /** Builds {@code INSERT INTO [table] ([a],[b]) VALUES(?,?)}. */
+    static String insertSql(String table, List<FieldInfo> columns) {
+        StringBuilder names = new StringBuilder();
+        StringBuilder marks = new StringBuilder();
+        for (FieldInfo field : columns) {
+            if (names.length() > 0) {
+                names.append(',');
+                marks.append(',');
+            }
+            names.append(quote(field.getColumnName()));
+            marks.append('?');
+        }
+        return "INSERT INTO " + quote(table) + " (" + names + ") VALUES(" + marks + ")";
+    }
+
+    /** Bracket-quotes an identifier, dropping any brackets it already has. */
+    private static String quote(String identifier) {
+        return "[" + identifier.replace("[", "").replace("]", "") + "]";
+    }
+
+    /**
+     * Binds insert values by type. DATETIME is bound as a timestamp so the time part is kept,
+     * which the old literal-based SQL also preserved.
+     */
+    private static void bind(PreparedStatement ps, List<FieldInfo> columns) throws SQLException {
+        int i = 1;
+        for (FieldInfo field : columns) {
+            Object value = field.value();
+            if (field.getType() == FieldType.BIT || field.getType() == FieldType.BOOLEAN) {
+                ps.setBoolean(i++, field.booleanValue()); // null binds as false, as before
+            } else if (value == null) {
+                ps.setObject(i++, null);
+            } else if (field.getType() == FieldType.DATETIME) {
+                ps.setTimestamp(i++, new Timestamp(field.dateValue().getTime()));
+            } else if (field.getType() == FieldType.DATE) {
+                ps.setDate(i++, new java.sql.Date(field.dateValue().getTime()));
+            } else if (field.getType() == FieldType.TEXT || field.getType() == FieldType.LONGTEXT) {
+                ps.setString(i++, field.stringValue());
+            } else {
+                ps.setObject(i++, value);
+            }
+        }
+    }
     @Override
     public boolean delete(Object Id, String table) throws ApplicationException {
         String SQL = "DELETE FROM [" + table + "] WHERE id=?";

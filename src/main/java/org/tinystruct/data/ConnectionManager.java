@@ -62,6 +62,8 @@ public final class ConnectionManager implements Runnable {
     private static final Set<String> CLASSPATH_RESOLVABLE_FILE_PARAMS =
             new HashSet<>(Arrays.asList("sslrootcert", "sslcert"));
 
+    private static final int DEFAULT_MAX_IDLE_CONNECTIONS = 10;
+
     private final ConcurrentLinkedQueue<Connection> connections;
     private final String driverName;
     private String url;
@@ -81,8 +83,9 @@ public final class ConnectionManager implements Runnable {
         this.driverName = config.get("driver");
         loadDatabaseDriver();
         loadDatabaseConfig(config);
-        this.maxConnections = !config.get("database.connections.max").trim().isEmpty() ?
-                Integer.parseInt(config.get("database.connections.max")) : 0;
+        // Maximum number of idle connections kept for reuse. Unset used to mean 0.
+        String max = config.get("database.connections.max").trim();
+        this.maxConnections = max.isEmpty() ? DEFAULT_MAX_IDLE_CONNECTIONS : Integer.parseInt(max);
         this.pending = false;
     }
 
@@ -351,27 +354,25 @@ public final class ConnectionManager implements Runnable {
      * @throws ApplicationException If there is an error creating a new connection.
      */
     public Connection getConnection() throws ApplicationException {
-        Connection connection;
         lock.lock();
         try {
-            if (!connections.isEmpty()) {
-                connection = connections.poll();
+            // Skip stale pooled connections in a loop; the old recursion went one stack frame
+            // deeper for every closed connection in the queue.
+            Connection connection;
+            while ((connection = connections.poll()) != null) {
                 try {
-                    if (connection.isClosed()) {
-                        logger.severe("Found an invalid connection, removing it.");
-                        connection = getConnection();
+                    if (!connection.isClosed()) {
+                        return connection;
                     }
+                    logger.severe("Found an invalid connection, removing it.");
                 } catch (SQLException ex) {
                     handleSQLException("Error while checking connection status.", ex);
-                    connection = getConnection();
                 }
-            } else {
-                connection = createNewConnection();
             }
+            return createNewConnection();
         } finally {
             lock.unlock();
         }
-        return connection;
     }
 
     private Connection createNewConnection() throws ApplicationException {

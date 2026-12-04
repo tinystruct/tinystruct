@@ -31,14 +31,14 @@ public class ConditionTest {
     public void testOrCondition() {
         Condition condition = new Condition();
         condition.select("users").or("name = 'John'");
-        assertEquals("SELECT * FROM users WHERE name = 'john'", condition.toString());
+        assertEquals("SELECT * FROM users WHERE name = 'John'", condition.toString());
     }
 
     @Test
     public void testOrderBy() {
         Condition condition = new Condition();
         condition.select("users").orderBy("age DESC");
-        assertEquals("SELECT * FROM users ORDER BY age desc", condition.toString());
+        assertEquals("SELECT * FROM users ORDER BY age DESC", condition.toString());
     }
 
     @Test
