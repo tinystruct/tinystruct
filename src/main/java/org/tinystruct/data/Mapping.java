@@ -18,6 +18,7 @@ package org.tinystruct.data;
 import org.tinystruct.ApplicationException;
 import org.tinystruct.ApplicationRuntimeException;
 import org.tinystruct.data.annotation.Column;
+import org.tinystruct.data.tools.SQLIdentifier;
 import org.tinystruct.data.annotation.Id;
 import org.tinystruct.data.annotation.Table;
 import org.tinystruct.data.component.Field;
@@ -281,6 +282,12 @@ public class Mapping {
      * Quotes the table (and optional schema) for the repository dialect.
      */
     private static String quoteTable(int dialect, String table, String schema) {
+        // Identifiers cannot be bound as parameters, so they are allow-listed here, once,
+        // when the mapping loads.
+        SQLIdentifier.requireName(table);
+        if (!schema.isEmpty()) {
+            SQLIdentifier.requireName(schema);
+        }
         switch (dialect) {
             case 0: // MySQL
                 return schema.isEmpty()
@@ -341,6 +348,9 @@ public class Mapping {
         final boolean id;
 
         FieldTemplate(String key, FieldInfo prototype, boolean needsGeneratedId, boolean id) {
+            if (prototype.getColumnName() != null) {
+                SQLIdentifier.requireName(prototype.getColumnName());
+            }
             this.key = key;
             this.prototype = prototype;
             this.needsGeneratedId = needsGeneratedId;

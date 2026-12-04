@@ -18,6 +18,7 @@ package org.tinystruct.data.component;
 import org.tinystruct.ApplicationException;
 import org.tinystruct.ApplicationRuntimeException;
 import org.tinystruct.data.Data;
+import org.tinystruct.data.tools.SQLIdentifier;
 import org.tinystruct.data.Mapping;
 import org.tinystruct.data.Repository;
 import org.tinystruct.data.repository.Type;
@@ -28,6 +29,8 @@ import org.tinystruct.system.util.ClassInfo;
 import java.sql.Timestamp;
 import java.time.LocalDateTime;
 import java.util.Date;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.logging.Level;
@@ -442,10 +445,17 @@ public abstract class AbstractData implements Data {
      */
     @Override
     public Data setRequestFields(String fields) {
-        if (fields.equalsIgnoreCase("*")) {
+        if (fields.trim().equals("*")) {
             this.fields = this.allFields;
         } else {
-            this.fields = fields;
+            // Allow-list: every requested field must be a mapped column.
+            List<String> mapped = mappedColumns();
+            StringBuilder requested = new StringBuilder();
+            for (String field : fields.split(",")) {
+                if (requested.length() > 0) requested.append(",");
+                requested.append(SQLIdentifier.requireColumn(field, mapped));
+            }
+            this.fields = requested.toString();
         }
         return this;
     }
@@ -455,12 +465,12 @@ public abstract class AbstractData implements Data {
      */
     @Override
     public Data orderBy(String[] fieldNames) {
+        // Allow-list: each term is a mapped column with an optional ASC/DESC.
+        List<String> mapped = mappedColumns();
         StringBuilder orders = new StringBuilder();
-        for (String fields : fieldNames) {
-            if (orders.length() > 0)
-                orders.append(",").append(fields);
-            else
-                orders.append(fields);
+        for (String term : fieldNames) {
+            if (orders.length() > 0) orders.append(",");
+            orders.append(SQLIdentifier.requireOrderTerm(term, mapped));
         }
 
         this.orderBy = orders.toString();
@@ -528,8 +538,9 @@ public abstract class AbstractData implements Data {
         condition.setRequestFields(fields);
         if (this.orderBy != null) condition.orderBy(this.orderBy);
 
+        String column = SQLIdentifier.requireColumn(PK, mappedColumns());
         Row row = this.findOne(condition.select(this.table).and(
-                PK + "=?").toString(), new Object[]{value});
+                column + "=?").toString(), new Object[]{value});
 
         if (!row.isEmpty())
             this.setData(row);
@@ -595,6 +606,21 @@ public abstract class AbstractData implements Data {
      */
     @Override
     public void setTableName(String table) {
-        this.table = table;
+        this.table = SQLIdentifier.requireTable(table);
+    }
+
+    /**
+     * Column names of the mapped class; the allow-list for caller-supplied identifiers.
+     */
+    private List<String> mappedColumns() {
+        List<String> columns = new ArrayList<>();
+        if (this.readyFields != null) {
+            for (FieldInfo info : this.readyFields.values()) {
+                if (info.getColumnName() != null) {
+                    columns.add(info.getColumnName());
+                }
+            }
+        }
+        return columns;
     }
 }

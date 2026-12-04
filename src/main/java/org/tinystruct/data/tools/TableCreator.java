@@ -24,7 +24,8 @@ import org.tinystruct.data.repository.Type;
 
 import java.util.ArrayList;
 import java.util.List;
-import java.util.regex.Pattern;
+
+
 
 /**
  * Creates the table of a mapped class when it does not exist yet, from the column
@@ -40,9 +41,7 @@ import java.util.regex.Pattern;
  */
 public final class TableCreator {
     private static final int DEFAULT_LENGTH = 255;
-    private static final Pattern COLUMN_NAME = Pattern.compile("[A-Za-z_][A-Za-z0-9_$]*");
-    // Table names arrive already quoted for the dialect and may carry a schema.
-    private static final Pattern TABLE_NAME = Pattern.compile("[A-Za-z0-9_$.`\"\\[\\]]+");
+
 
     private TableCreator() {
     }
@@ -79,7 +78,10 @@ public final class TableCreator {
         if (dialect == Type.Redis) {
             throw new ApplicationRuntimeException("Tables cannot be created for " + dialect);
         }
-        if (table == null || !TABLE_NAME.matcher(table).matches()) {
+        // Table names arrive already quoted for the dialect and may carry a schema.
+        try {
+            SQLIdentifier.requireTable(table);
+        } catch (IllegalArgumentException e) {
             throw new ApplicationRuntimeException("Invalid table name: " + table);
         }
 
@@ -126,7 +128,7 @@ public final class TableCreator {
      * their identifiers, the others fold unquoted names to their own case.
      */
     private static String quote(Type dialect, String name) {
-        if (name == null || !COLUMN_NAME.matcher(name).matches()) {
+        if (!SQLIdentifier.isName(name)) {
             throw new ApplicationRuntimeException("Invalid column name: " + name);
         }
 

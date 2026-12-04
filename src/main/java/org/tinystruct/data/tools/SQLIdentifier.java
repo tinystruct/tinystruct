@@ -1,0 +1,125 @@
+package org.tinystruct.data.tools;
+
+import java.util.Collection;
+import java.util.Locale;
+import java.util.regex.Pattern;
+
+/**
+ * Allow-list validation for the parts of a SQL statement that cannot be bound as parameters:
+ * table names, column names and sort directions.
+ * <p>
+ * The framework's SQL injection defense follows the OWASP SQL Injection Prevention Cheat Sheet:
+ * <ol>
+ *   <li><b>Parameterized queries</b> for every value. Repositories bind all values with
+ *       {@code ?} placeholders and never place them in the SQL text.</li>
+ *   <li><b>Allow-list validation</b> (this class) for identifiers, which JDBC cannot bind.
+ *       Mapping files are checked when they load, and {@code setRequestFields}, {@code orderBy}
+ *       and {@code findOneByKey} accept only columns of the mapped class.</li>
+ *   <li><b>Defense in depth</b>: {@link SQLInjectionDetector} screens the final SQL text, which
+ *       catches unsafe fragments passed to the raw predicate methods {@code Condition.and/or/with}
+ *       and {@code findWith}. Those methods take SQL, so values must still use {@code ?}.</li>
+ * </ol>
+ */
+public final class SQLIdentifier {
+
+    /** A plain, unquoted identifier: a letter or underscore, then letters, digits, _ or $. */
+    private static final Pattern NAME = Pattern.compile("[A-Za-z_][A-Za-z0-9_$]*");
+    /** One table part, optionally quoted for a dialect: name, `name`, "name" or [name]. */
+    private static final Pattern TABLE_PART = Pattern.compile(
+            "[A-Za-z_][A-Za-z0-9_$]*|`[A-Za-z_][A-Za-z0-9_$]*`|\"[A-Za-z_][A-Za-z0-9_$]*\"|\\[[A-Za-z_][A-Za-z0-9_$]*]");
+
+    private SQLIdentifier() {
+    }
+
+    /**
+     * Returns whether {@code name} is a plain identifier.
+     *
+     * @param name the candidate
+     * @return true if it matches the identifier allow-list
+     */
+    public static boolean isName(String name) {
+        return name != null && NAME.matcher(name).matches();
+    }
+
+    /**
+     * Requires a plain identifier, for example a column or schema name.
+     *
+     * @param name the candidate
+     * @return the same name
+     * @throws IllegalArgumentException if it is not a plain identifier
+     */
+    public static String requireName(String name) {
+        if (!isName(name)) {
+            throw new IllegalArgumentException("Invalid SQL identifier: " + name);
+        }
+        return name;
+    }
+
+    /**
+     * Requires a table reference: {@code table} or {@code schema.table}, where each part may be
+     * quoted for the dialect.
+     *
+     * @param table the candidate
+     * @return the same table reference
+     * @throws IllegalArgumentException if any part is not an allowed identifier
+     */
+    public static String requireTable(String table) {
+        if (table == null || table.isEmpty()) {
+            throw new IllegalArgumentException("Invalid SQL table name: " + table);
+        }
+        String[] parts = table.split("\\.", -1);
+        if (parts.length > 2) {
+            throw new IllegalArgumentException("Invalid SQL table name: " + table);
+        }
+        for (String part : parts) {
+            if (!TABLE_PART.matcher(part).matches()) {
+                throw new IllegalArgumentException("Invalid SQL table name: " + table);
+            }
+        }
+        return table;
+    }
+
+    /**
+     * Requires a column that belongs to {@code allowed}, compared without regard to case.
+     *
+     * @param column  the candidate
+     * @param allowed the mapped column names
+     * @return the mapped spelling of the column
+     * @throws IllegalArgumentException if the column is not mapped
+     */
+    public static String requireColumn(String column, Collection<String> allowed) {
+        String candidate = column == null ? null : column.trim();
+        for (String known : allowed) {
+            if (known != null && known.equalsIgnoreCase(candidate)) {
+                return known;
+            }
+        }
+        throw new IllegalArgumentException("Unknown column: " + column);
+    }
+
+    /**
+     * Requires one ORDER BY term: a column from {@code allowed}, optionally followed by
+     * {@code ASC} or {@code DESC}. With {@code allowed == null} only the identifier syntax is
+     * checked.
+     *
+     * @param term    the candidate, for example {@code "created_at DESC"}
+     * @param allowed the mapped column names, or null
+     * @return the normalized term
+     * @throws IllegalArgumentException if the term is not allowed
+     */
+    public static String requireOrderTerm(String term, Collection<String> allowed) {
+        String[] tokens = term == null ? new String[0] : term.trim().split("\\s+");
+        if (tokens.length == 0 || tokens.length > 2 || tokens[0].isEmpty()) {
+            throw new IllegalArgumentException("Invalid ORDER BY term: " + term);
+        }
+        String column = allowed == null ? requireName(tokens[0]) : requireColumn(tokens[0], allowed);
+        if (tokens.length == 1) {
+            return column;
+        }
+        String direction = tokens[1].toUpperCase(Locale.ROOT);
+        if (!direction.equals("ASC") && !direction.equals("DESC")) {
+            throw new IllegalArgumentException("Invalid ORDER BY direction: " + term);
+        }
+        return column + " " + direction;
+    }
+}

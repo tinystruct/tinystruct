@@ -260,6 +260,30 @@ public class MappingTest {
         }
     }
 
+    @Test
+    public void testUnsafeIdentifiersInMappingAreRejected() {
+        assertThrows(IllegalArgumentException.class,
+                () -> Mapping.getMappedField(new UnsafeColumn(repositoryOfType(Type.MySQL))));
+        assertThrows(IllegalArgumentException.class,
+                () -> Mapping.getMappedField(new UnsafeTable(repositoryOfType(Type.MySQL))));
+    }
+
+    @org.tinystruct.data.annotation.Table(name = "widgets")
+    private static final class UnsafeColumn extends FakeData {
+        @Column(name = "name`; DROP TABLE widgets; --", type = "VARCHAR", length = 10)
+        private String name;
+
+        UnsafeColumn(Repository repository) {
+            super("UnsafeColumn", repository);
+        }
+    }
+
+    @org.tinystruct.data.annotation.Table(name = "widgets` WHERE 1=1 --")
+    private static final class UnsafeTable extends FakeData {
+        UnsafeTable(Repository repository) {
+            super("UnsafeTable", repository);
+        }
+    }
     @org.tinystruct.data.annotation.Table(name = "widgets",
             id = @Id(name = "Id", column = "id", type = "INTEGER", autoIncrement = true))
     private static class AnnotatedWidget extends FakeData {

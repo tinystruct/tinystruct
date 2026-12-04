@@ -54,4 +54,14 @@ public class ConditionTest {
         condition.setRequestFields("id, name").select("users");
         assertEquals("SELECT id, name FROM users", condition.toString());
     }
+
+    @Test
+    public void testIdentifiersAreAllowListed() {
+        assertThrows(IllegalArgumentException.class, () -> new Condition().select("users; DROP TABLE users"));
+        assertThrows(IllegalArgumentException.class, () -> new Condition().setRequestFields("id, (SELECT password FROM admin)"));
+        assertThrows(IllegalArgumentException.class, () -> new Condition().select("users").orderBy("id; DROP TABLE users"));
+        assertThrows(IllegalArgumentException.class, () -> new Condition().select("users").orderBy("(CASE WHEN 1=1 THEN id END)"));
+        assertEquals("SELECT * FROM users ORDER BY age DESC,name",
+                new Condition().select("users").orderBy("age desc, name").toString());
+    }
 }

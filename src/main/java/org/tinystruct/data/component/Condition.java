@@ -15,6 +15,8 @@
  *******************************************************************************/
  package org.tinystruct.data.component;
 
+ import org.tinystruct.data.tools.SQLIdentifier;
+
  import java.io.Serializable;
 
  /**
@@ -48,14 +50,15 @@
          if (table == null || table.trim().isEmpty()) {
              throw new IllegalArgumentException("Table name must not be null or empty.");
          }
-         this.table = table;
+         this.table = SQLIdentifier.requireTable(table);
          this.sqlBuilder.setLength(0); // Clear the current SQL builder
          this.sqlBuilder.append("SELECT ").append(this.fields).append(" FROM ").append(this.table).append(this.orders);
          return this;
      }
 
      /**
-      * Adds an AND condition to the SQL query.
+      * Adds an AND condition to the SQL query. The condition is raw SQL: put values in
+      * {@code ?} placeholders and pass them as parameters, never concatenate them.
       *
       * @param condition The condition to add (non-null and non-empty).
       * @return The updated Condition object.
@@ -102,7 +105,13 @@
          if (orders == null || orders.trim().isEmpty()) {
              throw new IllegalArgumentException("Order clause must not be null or empty.");
          }
-         this.orders = " ORDER BY " + orders;
+         // Identifiers and directions only (allow-list); values cannot appear in ORDER BY.
+         StringBuilder terms = new StringBuilder();
+         for (String term : orders.split(",")) {
+             if (terms.length() > 0) terms.append(",");
+             terms.append(SQLIdentifier.requireOrderTerm(term, null));
+         }
+         this.orders = " ORDER BY " + terms;
          this.sqlBuilder.append(this.orders);
          return this;
      }
@@ -133,6 +142,11 @@
      public Condition setRequestFields(String fields) {
          if (fields == null || fields.trim().isEmpty()) {
              throw new IllegalArgumentException("Fields must not be null or empty.");
+         }
+         if (!"*".equals(fields.trim())) {
+             for (String field : fields.split(",")) {
+                 SQLIdentifier.requireName(field.trim());
+             }
          }
          this.fields = fields;
          return this;
