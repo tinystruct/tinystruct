@@ -73,6 +73,57 @@ public class ActionRegistryTest {
         assertEquals("lookupUsers", action.getMethod());
     }
 
+    @Test
+    public void testConcurrentRegistrationAndDispatch() throws Exception {
+        // Registration while requests are being dispatched used to race on a plain ArrayList.
+        int threads = 8;
+        int perThread = 50;
+        String group = "concurrent" + System.nanoTime();
+        java.util.concurrent.ExecutorService pool = java.util.concurrent.Executors.newFixedThreadPool(threads + 2);
+        java.util.concurrent.CountDownLatch start = new java.util.concurrent.CountDownLatch(1);
+        java.util.concurrent.atomic.AtomicBoolean done = new java.util.concurrent.atomic.AtomicBoolean(false);
+        java.util.List<java.util.concurrent.Future<?>> futures = new java.util.ArrayList<>();
+        try {
+            for (int t = 0; t < threads; t++) {
+                final int id = t;
+                futures.add(pool.submit(() -> {
+                    start.await();
+                    for (int i = 0; i < perThread; i++) {
+                        registry.set(app, group + "/t" + id + "/p" + i, "lookupUsers");
+                    }
+                    return null;
+                }));
+            }
+            for (int r = 0; r < 2; r++) {
+                futures.add(pool.submit(() -> {
+                    start.await();
+                    while (!done.get()) {
+                        registry.getAction(group + "/t0/p0/1"); // must never throw while lists change
+                    }
+                    return null;
+                }));
+            }
+            start.countDown();
+            for (int i = 0; i < threads; i++) {
+                futures.get(i).get(30, java.util.concurrent.TimeUnit.SECONDS);
+            }
+            done.set(true);
+            for (java.util.concurrent.Future<?> f : futures) {
+                f.get(30, java.util.concurrent.TimeUnit.SECONDS);
+            }
+        } finally {
+            done.set(true);
+            pool.shutdownNow();
+        }
+
+        // Every registration landed; none was lost to a racing put.
+        for (int t = 0; t < threads; t++) {
+            for (int i = 0; i < perThread; i++) {
+                assertNotNull(registry.getAction(group + "/t" + t + "/p" + i + "/7"),
+                        "missing " + group + "/t" + t + "/p" + i);
+            }
+        }
+    }
     public static class TestApp extends AbstractApplication {
         @Override
         public void init() {

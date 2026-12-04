@@ -16,6 +16,7 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Parameter;
 import java.util.*;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import java.util.stream.Collectors;
@@ -26,7 +27,8 @@ import java.util.stream.Collectors;
  */
 public final class ActionRegistry {
 
-    // Map to store pattern groups
+    // Map to store pattern groups. Each list is copy-on-write: dispatch reads it on every request
+    // without locking, and it is only written while actions are being registered.
     private static final Map<String, List<Action>> patternGroups = new ConcurrentHashMap<>();
     // Map to store URL patterns and their corresponding CommandLine objects per Mode
     private static final Map<String, Map<Mode, CommandLine>> commands = new ConcurrentHashMap<>();
@@ -139,9 +141,7 @@ public final class ActionRegistry {
         }
 
         String group = extractGroupFromPattern(action.getPathRule());
-        List<Action> actions = patternGroups.getOrDefault(group, new ArrayList<>());
-        actions.add(action);
-        patternGroups.put(group, actions);
+        patternGroups.computeIfAbsent(group, k -> new CopyOnWriteArrayList<>()).add(action);
     }
 
     /**
@@ -156,7 +156,7 @@ public final class ActionRegistry {
         Object[] args = new Object[]{};
         int bestPriority = Integer.MIN_VALUE; // assume lower numbers indicate higher priority
         String group = extractGroupFromPath(path);
-        List<Action> actions = patternGroups.getOrDefault(group, new ArrayList<>());
+        List<Action> actions = patternGroups.getOrDefault(group, Collections.emptyList());
         for (Action action : actions) {
             Matcher matcher = action.getPattern().matcher(path);
             if (matcher.matches()) {
@@ -335,7 +335,7 @@ public final class ActionRegistry {
      * @param method The method
      * @param mode   The execution mode
      */
-    private synchronized void initializePattern(Application app, String path, Method method, Mode mode) {
+    private void initializePattern(Application app, String path, Method method, Mode mode) {
         Class<?> clazz = app.getClass();
         String group = extractGroupFromPath(path);
 
@@ -348,14 +348,17 @@ public final class ActionRegistry {
                 MethodHandle handle = lookup.findVirtual(clazz, method.getName(),
                         MethodType.methodType(method.getReturnType(), types));
 
-                List<Action> actions = patternGroups.getOrDefault(group, new ArrayList<>());
-                Action action = createAction(actions.size(), app, patternBuilder.getExpression(),
-                        handle, method.getName(), method.getReturnType(),
-                        types, patternBuilder.getPriority(), mode);
-                action.setGenericParameterTypes(method.getGenericParameterTypes());
-
-                actions.add(action);
-                patternGroups.put(group, actions);
+                // compute() is atomic per group, so the id (the position in the group) and the
+                // insertion happen together even when applications register concurrently.
+                patternGroups.compute(group, (k, actions) -> {
+                    List<Action> list = actions != null ? actions : new CopyOnWriteArrayList<>();
+                    Action action = createAction(list.size(), app, patternBuilder.getExpression(),
+                            handle, method.getName(), method.getReturnType(),
+                            types, patternBuilder.getPriority(), mode);
+                    action.setGenericParameterTypes(method.getGenericParameterTypes());
+                    list.add(action);
+                    return list;
+                });
             } catch (IllegalAccessException e) {
                 throw new ApplicationRuntimeException(e);
             } catch (NoSuchMethodException e) {
