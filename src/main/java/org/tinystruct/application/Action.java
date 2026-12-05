@@ -223,7 +223,16 @@ public class Action implements org.tinystruct.application.Method<Object> {
             Object[] arguments;
             Class<?>[] types = this.getParameterTypes();
             if (types.length > 0) {
-                arguments = getArguments(app, args, types, context);
+                try {
+                    arguments = getArguments(app, args, types, context);
+                } catch (ApplicationRuntimeException e) {
+                    // Malformed client input (e.g. an out-of-range number): a 400 with a generic
+                    // message. The parser's own message stays in the log, not in the response.
+                    logger.fine("Argument conversion failed for " + method + ": " + e.getMessage());
+                    ApplicationException badRequest = new ApplicationException("Bad request: invalid argument.", 400);
+                    badRequest.initCause(e);
+                    throw badRequest;
+                }
             } else {
                 arguments = new Object[]{app};
             }
@@ -243,6 +252,11 @@ public class Action implements org.tinystruct.application.Method<Object> {
             } catch (InvocationTargetException e) {
                 // Handle target-specific exceptions.
                 throw new ApplicationException(method + ": " + e.getTargetException().getMessage(), e.getTargetException());
+            } catch (ApplicationException e) {
+                // Keep the status the action chose (e.g. 404), which wrapping used to drop.
+                ApplicationException wrapped = new ApplicationException(method + ": " + e.getMessage(), e.getStatus());
+                wrapped.initCause(e);
+                throw wrapped;
             } catch (Throwable e) {
                 // General error handling.
                 throw new ApplicationException(method + ": " + e.getMessage(), e);

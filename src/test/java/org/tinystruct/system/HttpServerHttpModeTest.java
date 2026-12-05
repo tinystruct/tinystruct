@@ -215,6 +215,41 @@ public class HttpServerHttpModeTest {
     }
 
     @Test
+    public void testActionStatusIsPreserved() throws Exception {
+        java.net.http.HttpResponse<String> response = java.net.http.HttpClient.newHttpClient().send(
+                java.net.http.HttpRequest.newBuilder(URI.create(BASE_URL + "/?q=api/missing")).GET().build(),
+                java.net.http.HttpResponse.BodyHandlers.ofString());
+        assertEquals(404, response.statusCode());
+        assertTrue(response.body().contains("Item not found"), response.body());
+    }
+
+    @Test
+    public void testServerErrorDoesNotLeakDetails() throws Exception {
+        java.net.http.HttpResponse<String> response = java.net.http.HttpClient.newHttpClient().send(
+                java.net.http.HttpRequest.newBuilder(URI.create(BASE_URL + "/?q=api/broken")).GET().build(),
+                java.net.http.HttpResponse.BodyHandlers.ofString());
+        assertEquals(500, response.statusCode());
+        assertFalse(response.body().contains("internal_table"), response.body());
+        assertEquals("Internal Server Error", response.body());
+    }
+    @Test
+    public void testMalformedNumberIsBadRequestNotServerError() throws Exception {
+        java.net.http.HttpClient client = java.net.http.HttpClient.newHttpClient();
+        java.net.http.HttpResponse<String> ok = client.send(
+                java.net.http.HttpRequest.newBuilder(URI.create(BASE_URL + "/?q=api/items/7")).GET().build(),
+                java.net.http.HttpResponse.BodyHandlers.ofString());
+        assertEquals(200, ok.statusCode());
+        assertEquals("item 7", ok.body());
+
+        // Matches the integer route pattern but overflows Integer.parseInt.
+        java.net.http.HttpResponse<String> overflow = client.send(
+                java.net.http.HttpRequest.newBuilder(URI.create(BASE_URL + "/?q=api/items/99999999999999999999")).GET().build(),
+                java.net.http.HttpResponse.BodyHandlers.ofString());
+        assertEquals(400, overflow.statusCode());
+        assertFalse(overflow.body().contains("NumberFormatException"), overflow.body());
+        assertFalse(overflow.body().contains("For input string"), overflow.body());
+    }
+    @Test
     public void testHttpMethodExtractionFromRequest() {
         // Test that HTTP method can be extracted from Method enum
         org.tinystruct.http.Method getMethod = org.tinystruct.http.Method.GET;
@@ -268,6 +303,19 @@ public class HttpServerHttpModeTest {
             return "DELETE user " + (id != null ? id : "unknown");
         }
 
+        @Action(value = "api/missing", mode = Action.Mode.HTTP_GET)
+        public String missing() throws org.tinystruct.ApplicationException {
+            throw new org.tinystruct.ApplicationException("Item not found", 404);
+        }
+
+        @Action(value = "api/broken", mode = Action.Mode.HTTP_GET)
+        public String broken() {
+            throw new IllegalStateException("SELECT secret FROM internal_table failed");
+        }
+        @Action(value = "api/items", mode = Action.Mode.HTTP_GET)
+        public String getItem(int id) {
+            return "item " + id;
+        }
         @Action(
             value = "api/ping",
             description = "Ping endpoint",

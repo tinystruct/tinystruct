@@ -455,7 +455,7 @@ public class HttpServer extends AbstractApplication implements Bootstrap {
                     responseStatus = ResponseStatus.INTERNAL_SERVER_ERROR;
 
                 try {
-                    sendErrorResponse(exchange, responseStatus.code(), e.getMessage() != null ? e.getMessage() : "Error in request processing");
+                    sendErrorResponse(exchange, responseStatus.code(), clientMessage(e, responseStatus.code()));
                 } catch (Exception ignored) {
                 }
             } catch (Exception e) {
@@ -479,6 +479,20 @@ public class HttpServer extends AbstractApplication implements Bootstrap {
                 // Try to send error only if headers haven't been committed yet
                 sendErrorResponse(exchange, 500, errorMessage);
             }
+        }
+
+        /**
+         * Text sent to the client for an error. 4xx messages describe the client's mistake and are
+         * kept. 5xx messages can carry internal details (SQL, class names), so outside
+         * {@code system.environment=development} they are replaced with a generic text; the full
+         * error is still logged.
+         */
+        private String clientMessage(ApplicationException e, int status) {
+            String environment = settings.getOrDefault("system.environment", "production");
+            if (status >= 500 && !"development".equalsIgnoreCase(environment)) {
+                return "Internal Server Error";
+            }
+            return e.getMessage() != null ? e.getMessage() : "Error in request processing";
         }
 
         private long maxContentLength() {
@@ -955,7 +969,7 @@ public class HttpServer extends AbstractApplication implements Bootstrap {
                             responseStatus = ResponseStatus.INTERNAL_SERVER_ERROR;
 
                         response.setStatus(responseStatus);
-                        response.writeAndFlush(e.getMessage() != null ? e.getMessage().getBytes(StandardCharsets.UTF_8) : new byte[0]);
+                        response.writeAndFlush(clientMessage(e, responseStatus.code()).getBytes(StandardCharsets.UTF_8));
                         response.close();
                     } catch (Exception ignored) {
                         // If we can't send an error (headers/body already sent or stream closed), just ignore.
