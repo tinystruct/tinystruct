@@ -2,11 +2,12 @@ package org.tinystruct.data.tools;
 
 import java.util.Collection;
 import java.util.Locale;
+import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
  * Allow-list validation for the parts of a SQL statement that cannot be bound as parameters:
- * table names, column names and sort directions.
+ * table names, column names, select-list projections and sort directions.
  * <p>
  * The framework's SQL injection defense follows the OWASP SQL Injection Prevention Cheat Sheet:
  * <ol>
@@ -14,7 +15,11 @@ import java.util.regex.Pattern;
  *       {@code ?} placeholders and never place them in the SQL text.</li>
  *   <li><b>Allow-list validation</b> (this class) for identifiers, which JDBC cannot bind.
  *       Mapping files are checked when they load, and {@code setRequestFields}, {@code orderBy}
- *       and {@code findOneByKey} accept only columns of the mapped class.</li>
+ *       and {@code findOneByKey} accept only columns of the mapped class.
+ *       {@code setRequestFields} also accepts simple projections over those columns
+ *       ({@link #requireProjection}): {@code COUNT}, {@code MAX}, {@code MIN}, {@code SUM} or
+ *       {@code AVG} with optional {@code DISTINCT}, {@code COUNT(*)}, and an optional plain
+ *       {@code AS} alias. The projection is rebuilt from its validated parts.</li>
  *   <li><b>Defense in depth</b>: {@link SQLInjectionDetector} screens the final SQL text, which
  *       catches unsafe fragments passed to the raw predicate methods {@code Condition.and/or/with}
  *       and {@code findWith}. Those methods take SQL, so values must still use {@code ?}.</li>
@@ -27,6 +32,17 @@ public final class SQLIdentifier {
     /** One table part, optionally quoted for a dialect: name, `name`, "name" or [name]. */
     private static final Pattern TABLE_PART = Pattern.compile(
             "[A-Za-z_][A-Za-z0-9_$]*|`[A-Za-z_][A-Za-z0-9_$]*`|\"[A-Za-z_][A-Za-z0-9_$]*\"|\\[[A-Za-z_][A-Za-z0-9_$]*]");
+    /**
+     * One select-list projection: a column, or an aggregate over a column or {@code *}, with an
+     * optional alias. Anchored by {@code matches()}; no nested quantifiers.
+     */
+    private static final Pattern PROJECTION = Pattern.compile(
+            "\\s*(?:"
+                    + "(?<func>COUNT|MAX|MIN|SUM|AVG)\\s*\\(\\s*(?:(?<distinct>DISTINCT)\\s+)?"
+                    + "(?<arg>\\*|[A-Za-z_][A-Za-z0-9_$]*)\\s*\\)"
+                    + "|(?<column>[A-Za-z_][A-Za-z0-9_$]*)"
+                    + ")(?:\\s+AS\\s+(?<alias>[A-Za-z_][A-Za-z0-9_$]*))?\\s*",
+            Pattern.CASE_INSENSITIVE);
 
     private SQLIdentifier() {
     }
@@ -121,5 +137,66 @@ public final class SQLIdentifier {
             throw new IllegalArgumentException("Invalid ORDER BY direction: " + term);
         }
         return column + " " + direction;
+    }
+
+    /**
+     * Requires one select-list projection from a small fixed grammar:
+     * <pre>
+     * projection := (column | FUNC "(" [DISTINCT] column ")" | COUNT "(" "*" ")") [AS alias]
+     * FUNC       := COUNT | MAX | MIN | SUM | AVG
+     * </pre>
+     * Keywords match in any letter case and any whitespace may surround the tokens. Columns
+     * must belong to {@code allowed}; with {@code allowed == null} only the identifier syntax is
+     * checked. The alias must be a plain identifier. Everything else is rejected, including
+     * other functions, sub-queries, quotes, comments, arithmetic and nested parentheses.
+     *
+     * @param term    the candidate, for example {@code "max(chapter_id) as max_chapter"}
+     * @param allowed the mapped column names, or null
+     * @return the projection rebuilt from its validated parts, for example
+     * {@code "MAX(chapter_id) AS max_chapter"}
+     * @throws IllegalArgumentException if the term is not an allowed projection
+     */
+    public static String requireProjection(String term, Collection<String> allowed) {
+        if (term == null) {
+            throw new IllegalArgumentException("Invalid SQL projection: null");
+        }
+        Matcher m = PROJECTION.matcher(term);
+        if (!m.matches()) {
+            throw new IllegalArgumentException("Invalid SQL projection: " + term);
+        }
+
+        StringBuilder projection = new StringBuilder();
+        String function = m.group("func");
+        if (function == null) {
+            projection.append(column(m.group("column"), allowed));
+        } else {
+            function = function.toUpperCase(Locale.ROOT);
+            boolean distinct = m.group("distinct") != null;
+            String arg = m.group("arg");
+            projection.append(function).append('(');
+            if ("*".equals(arg)) {
+                if (!function.equals("COUNT") || distinct) {
+                    throw new IllegalArgumentException("Invalid SQL projection: " + term);
+                }
+                projection.append('*');
+            } else {
+                if (arg.equalsIgnoreCase("DISTINCT")) {
+                    throw new IllegalArgumentException("Invalid SQL projection: " + term);
+                }
+                if (distinct) projection.append("DISTINCT ");
+                projection.append(column(arg, allowed));
+            }
+            projection.append(')');
+        }
+
+        String alias = m.group("alias");
+        if (alias != null) {
+            projection.append(" AS ").append(requireName(alias));
+        }
+        return projection.toString();
+    }
+
+    private static String column(String column, Collection<String> allowed) {
+        return allowed == null ? requireName(column) : requireColumn(column, allowed);
     }
 }

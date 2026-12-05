@@ -143,12 +143,23 @@
          if (fields == null || fields.trim().isEmpty()) {
              throw new IllegalArgumentException("Fields must not be null or empty.");
          }
-         if (!"*".equals(fields.trim())) {
-             for (String field : fields.split(",")) {
-                 SQLIdentifier.requireName(field.trim());
-             }
+         if ("*".equals(fields.trim())) {
+             this.fields = "*";
+             return this;
          }
-         this.fields = fields;
+         // No mapping is available here, so projections are checked for syntax only.
+         StringBuilder requested = new StringBuilder();
+         boolean plainColumns = true;
+         for (String field : fields.split(",")) {
+             String projection = SQLIdentifier.requireProjection(field, null);
+             if (!projection.equals(field.trim()) || projection.contains("(") || projection.contains(" AS ")) {
+                 plainColumns = false;
+             }
+             if (requested.length() > 0) requested.append(",");
+             requested.append(projection);
+         }
+         // Plain column lists keep the caller's text, as before; projections use the normalized form.
+         this.fields = plainColumns ? fields : requested.toString();
          return this;
      }
 

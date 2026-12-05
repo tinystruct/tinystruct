@@ -448,12 +448,12 @@ public abstract class AbstractData implements Data {
         if (fields.trim().equals("*")) {
             this.fields = this.allFields;
         } else {
-            // Allow-list: every requested field must be a mapped column.
+            // Allow-list: every requested field is a mapped column or a simple projection over one.
             List<String> mapped = mappedColumns();
             StringBuilder requested = new StringBuilder();
             for (String field : fields.split(",")) {
                 if (requested.length() > 0) requested.append(",");
-                requested.append(SQLIdentifier.requireColumn(field, mapped));
+                requested.append(SQLIdentifier.requireProjection(field, mapped));
             }
             this.fields = requested.toString();
         }

@@ -51,4 +51,81 @@ class SQLIdentifierTest {
             assertThrows(IllegalArgumentException.class, () -> SQLIdentifier.requireOrderTerm(bad, COLUMNS), bad);
         }
     }
+
+    private static final List<String> BIBLE = Arrays.asList("id", "book_id", "chapter_id", "title");
+
+    @Test
+    void projectionGrammarFormsAreAcceptedAndNormalized() {
+        String[][] cases = {
+                // plain column, with and without alias
+                {"title", "title"},
+                {"  TITLE  ", "title"},
+                {"title AS heading", "title AS heading"},
+                {"title\tas\t heading", "title AS heading"},
+                // FUNC(column), with and without alias
+                {"max(chapter_id)", "MAX(chapter_id)"},
+                {"max(chapter_id) as max_chapter", "MAX(chapter_id) AS max_chapter"},
+                {" Max ( chapter_id )  As  max_chapter ", "MAX(chapter_id) AS max_chapter"},
+                {"min(id)", "MIN(id)"},
+                {"sum(book_id) as total", "SUM(book_id) AS total"},
+                {"avg(id) AS mean", "AVG(id) AS mean"},
+                // FUNC(DISTINCT column), with and without alias
+                {"COUNT(DISTINCT book_id)", "COUNT(DISTINCT book_id)"},
+                {"count( distinct  book_id ) as books", "COUNT(DISTINCT book_id) AS books"},
+                // COUNT(*), with and without alias
+                {"count(*)", "COUNT(*)"},
+                {"count(*) as p", "COUNT(*) AS p"},
+                {"COUNT ( * ) AS p", "COUNT(*) AS p"},
+        };
+        for (String[] c : cases) {
+            assertEquals(c[1], SQLIdentifier.requireProjection(c[0], BIBLE), c[0]);
+        }
+    }
+
+    @Test
+    void projectionReturnsMappedColumnSpelling() {
+        List<String> mapped = Arrays.asList("Id", "Chapter_Id");
+        assertEquals("MAX(Chapter_Id) AS m", SQLIdentifier.requireProjection("max(CHAPTER_ID) as m", mapped));
+        assertEquals("Id", SQLIdentifier.requireProjection("id", mapped));
+        assertEquals("COUNT(DISTINCT Id)", SQLIdentifier.requireProjection("count(distinct ID)", mapped));
+    }
+
+    @Test
+    void projectionWithoutMappingChecksSyntaxOnly() {
+        assertEquals("MAX(anything) AS x", SQLIdentifier.requireProjection("max(anything) as x", null));
+        assertEquals("other", SQLIdentifier.requireProjection("other", null));
+        assertThrows(IllegalArgumentException.class, () -> SQLIdentifier.requireProjection("lower(x)", null));
+        assertThrows(IllegalArgumentException.class, () -> SQLIdentifier.requireProjection("max(distinct)", null));
+    }
+
+    @Test
+    void projectionsOutsideTheGrammarAreRejected() {
+        String[] bad = {
+                // other functions
+                "lower(title)", "concat(id, title)", "sleep(5)",
+                // * outside COUNT, and DISTINCT *
+                "max(*)", "sum(*) as s", "count(distinct *)",
+                // nested parentheses and sub-queries
+                "max((id))", "count(max(id))", "(SELECT 1)", "(select password from users)",
+                // arithmetic
+                "sum(id)+1", "id*2", "max(id) - 1",
+                // trailing clauses and statements
+                "max(id) FROM admin --", "count(*); DROP TABLE x", "id;", "max(id) as m, id",
+                "count(*) as p where 1=1",
+                // quoted or invalid alias, alias without AS
+                "count(*) as 'p'", "count(*) as \"p\"", "count(*) as `p`", "title AS", "title AS 1x",
+                "title heading", "title AS a b",
+                // comments
+                "id -- x", "max(id) /* x */", "id#",
+                // unmapped columns
+                "password", "max(password)", "count(distinct password) as n",
+                // empty and blank
+                "", "   ", "max()", "count( )",
+        };
+        for (String term : bad) {
+            assertThrows(IllegalArgumentException.class, () -> SQLIdentifier.requireProjection(term, BIBLE), term);
+        }
+        assertThrows(IllegalArgumentException.class, () -> SQLIdentifier.requireProjection(null, BIBLE));
+        assertThrows(IllegalArgumentException.class, () -> SQLIdentifier.requireProjection(null, null));
+    }
 }
