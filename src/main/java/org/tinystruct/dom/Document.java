@@ -22,6 +22,7 @@ import org.xml.sax.InputSource;
 import org.xml.sax.SAXException;
 import org.xml.sax.helpers.DefaultHandler;
 
+import javax.xml.XMLConstants;
 import javax.xml.parsers.ParserConfigurationException;
 import javax.xml.parsers.SAXParser;
 import javax.xml.parsers.SAXParserFactory;
@@ -140,18 +141,12 @@ public class Document extends DefaultHandler {
      */
     public boolean load(InputStream input) {
         try {
-            SAXParserFactory factory = SAXParserFactory.newInstance();
-
-            // Configure parser for HTML/XML handling
-            factory.setValidating(false);
-            factory.setNamespaceAware(true);
+            SAXParserFactory factory = secureFactory(true);
 
             // Set features for more lenient HTML parsing
             if (documentType != DocumentType.XML) {
                 factory.setFeature("http://xml.org/sax/features/namespaces", false);
-                factory.setFeature("http://xml.org/sax/features/validation", false);
                 factory.setFeature("http://apache.org/xml/features/nonvalidating/load-dtd-grammar", false);
-                factory.setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false);
             }
 
             SAXParser saxParser = factory.newSAXParser();
@@ -190,8 +185,7 @@ public class Document extends DefaultHandler {
      */
     public boolean load(URL inputURL) {
         try {
-            SAXParserFactory factory = SAXParserFactory.newInstance();
-            SAXParser saxParser = factory.newSAXParser();
+            SAXParser saxParser = secureFactory(false).newSAXParser();
             saxParser.parse(inputURL.toString(), this);
         } catch (javax.xml.parsers.ParserConfigurationException ex) {
             LOG.severe("XML config error while attempting to read XML file \n'"
@@ -215,9 +209,8 @@ public class Document extends DefaultHandler {
 
     public boolean read(String text) throws ApplicationException {
         try {
-            SAXParserFactory factory = SAXParserFactory.newInstance();
-            SAXParser saxParser = factory.newSAXParser();
-            saxParser.parse(new ByteArrayInputStream(text.getBytes()), this);
+            SAXParser saxParser = secureFactory(false).newSAXParser();
+            saxParser.parse(new InputSource(new StringReader(text)), this);
         } catch (javax.xml.parsers.ParserConfigurationException ex) {
             LOG.severe("XML config ParserConfigurationException error while attempting to read XML text");
             LOG.severe(ex.getMessage());
@@ -438,35 +431,51 @@ public class Document extends DefaultHandler {
         }
     }
 
+    /**
+     * Resolves only the bundled DTDs listed in {@code doctypeMap}, from the classpath. Every other
+     * identifier resolves to empty content, so the parser never opens a {@code SYSTEM} URL or file
+     * named by the document (XXE, SSRF).
+     */
     @Override
-    public InputSource resolveEntity(String publicId, String systemId)
-            throws SAXException {
-        InputSource source;
-
-        try {
-            String path = doctypeMap.get(publicId);
-            source = getInputSource(path, null);
-            if (source != null) {
-                path = doctypeMap.get(systemId);
-                source = getInputSource(path, source);
-            }
-        } catch (Exception e) {
-            throw new SAXException(e.toString());
+    public InputSource resolveEntity(String publicId, String systemId) {
+        String path = publicId != null ? doctypeMap.get(publicId) : null;
+        if (path == null && systemId != null) {
+            path = doctypeMap.get(systemId);
         }
-
-        return source;
-    }
-
-    private InputSource getInputSource(String path, InputSource source) {
         if (path != null) {
             try (InputStream in = Resources.getResourceAsStream(path)) {
-                source = new InputSource(in);
+                if (in != null) {
+                    // Read fully: the parser consumes the source after this method returns.
+                    return new InputSource(new ByteArrayInputStream(in.readAllBytes()));
+                }
             } catch (IOException e) {
                 LOG.severe(e.getMessage());
             }
         }
+        return new InputSource(new StringReader(""));
+    }
 
-        return source;
+    /**
+     * Creates a SAX parser factory hardened against XML external entity attacks (OWASP XXE
+     * Prevention Cheat Sheet). External general and parameter entities and external DTDs are
+     * never loaded, and secure processing caps entity expansion. A DOCTYPE is still allowed, so
+     * existing documents that declare one keep parsing.
+     *
+     * @param namespaceAware whether the parser is namespace aware
+     * @return the configured factory
+     * @throws ParserConfigurationException if a required feature is unsupported
+     * @throws SAXException                 if a required feature is unsupported
+     */
+    static SAXParserFactory secureFactory(boolean namespaceAware) throws ParserConfigurationException, SAXException {
+        SAXParserFactory factory = SAXParserFactory.newInstance();
+        factory.setValidating(false);
+        factory.setNamespaceAware(namespaceAware);
+        factory.setXIncludeAware(false);
+        factory.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true);
+        factory.setFeature("http://xml.org/sax/features/external-general-entities", false);
+        factory.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
+        factory.setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false);
+        return factory;
     }
 
     /**
@@ -485,20 +494,7 @@ public class Document extends DefaultHandler {
             html = preprocessHtml(html);
 
             // Configure parser
-            SAXParserFactory factory = SAXParserFactory.newInstance();
-            factory.setValidating(false);
-            factory.setNamespaceAware(false);
-
-            // Disable DTD loading and validation
-            try {
-                factory.setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false);
-            } catch (ParserConfigurationException e) {
-                // Ignore if features are not supported
-                logger.log(Level.WARNING, "Could not configure parser features", e);
-            }
-
-            // Parse the HTML
-            SAXParser parser = factory.newSAXParser();
+            SAXParser parser = secureFactory(false).newSAXParser();
             parser.parse(new InputSource(new StringReader(html)), this);
             return html;
         } catch (Exception ex) {
