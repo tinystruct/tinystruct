@@ -22,10 +22,22 @@ import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
 import java.util.Properties;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.logging.Logger;
 
+/**
+ * Configuration loaded from a properties file on the classpath.
+ * <p>
+ * All instances for the same file share one in-memory {@link Properties}. {@link #set} and
+ * {@link #remove} change memory only; call {@link #saveProperties()} to write the file.
+ */
 public class Settings implements Configuration<String> {
     private static final long serialVersionUID = 8348657988449703373L;
     private static final String DEFAULT_FILE = "application.properties";
@@ -60,16 +72,20 @@ public class Settings implements Configuration<String> {
     }
 
 
+    /**
+     * Sets a property in memory. The file is not written; call {@link #saveProperties()} for that.
+     */
     @Override
     public void set(String key, String value) {
         properties.put(key, value);
-        saveProperties();
     }
 
+    /**
+     * Removes a property from memory. The file is not written; call {@link #saveProperties()} for that.
+     */
     @Override
     public void remove(String key) {
         properties.remove(key);
-        saveProperties();
     }
 
     @Override
@@ -97,6 +113,10 @@ public class Settings implements Configuration<String> {
         return properties.toString();
     }
 
+    /**
+     * Writes the properties back to the classpath file they were loaded from. Nothing is written
+     * when the file is not on the filesystem, for example inside a jar.
+     */
     public void saveProperties() {
         URL resource = Settings.class.getClassLoader().getResource(this.file != null ? this.file : DEFAULT_FILE);
         if (null != resource) {
@@ -107,12 +127,9 @@ public class Settings implements Configuration<String> {
                 throw new ApplicationRuntimeException(e.getMessage());
             }
 
-            String path = uri.getPath();
-            if (path != null) {
-                try (FileOutputStream outputStream = new FileOutputStream(path); OutputStream out = new BufferedOutputStream(outputStream)) {
-                    properties.store(out, "#tinystruct configuration");
-                } catch (FileNotFoundException e) {
-                    throw new ApplicationRuntimeException("File not found:" + e.getMessage(), e);
+            if ("file".equalsIgnoreCase(uri.getScheme())) {
+                try {
+                    store(properties, Paths.get(uri));
                 } catch (IOException e) {
                     throw new ApplicationRuntimeException("Error saving properties: " + e.getMessage(), e);
                 }
@@ -120,11 +137,38 @@ public class Settings implements Configuration<String> {
         }
     }
 
+    /**
+     * Writes {@code properties} to {@code target} through a temporary file in the same directory
+     * and a rename, so a crash never leaves a truncated file behind.
+     */
+    static void store(Properties properties, Path target) throws IOException {
+        Path dir = target.toAbsolutePath().getParent();
+        Path temp = Files.createTempFile(dir, target.getFileName().toString(), ".tmp");
+        try {
+            try (OutputStream out = new BufferedOutputStream(Files.newOutputStream(temp))) {
+                properties.store(out, "#tinystruct configuration");
+            }
+            try {
+                Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+            } catch (AtomicMoveNotSupportedException e) {
+                Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING);
+            }
+        } finally {
+            Files.deleteIfExists(temp);
+        }
+    }
+
     private static final class SingletonHolder {
         public static final SingletonHolder INSTANCE = new SingletonHolder();
-        private final Properties properties = new Properties();
+        // One Properties per file name, loaded once. Different files never share entries.
+        private final ConcurrentHashMap<String, Properties> files = new ConcurrentHashMap<>();
 
         private Properties getProperties(String fileName) {
+            return files.computeIfAbsent(fileName, SingletonHolder::load);
+        }
+
+        private static Properties load(String fileName) {
+            Properties properties = new Properties();
             try (InputStream in = Settings.class.getClassLoader().getResourceAsStream(fileName)) {
                 if (in != null) {
                     try (InputStreamReader reader = new InputStreamReader(
