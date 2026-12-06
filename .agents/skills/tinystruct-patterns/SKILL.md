@@ -80,7 +80,8 @@ bin/dispatcher.cmd text eol=crlf
 - **On Windows use `bin\dispatcher.cmd`.** The shell script joins the classpath with `:`, so under Git Bash/MSYS it fails with `ClassNotFoundException: org.tinystruct.system.Dispatcher`. Use WSL, or the `.cmd`.
 - **Only the tinystruct jar is on the classpath.** The framework no longer ships a fat jar by default, so your other modules, JDBC drivers and libraries (jjwt, lettuce, …) must be in `lib/`: `mvn dependency:copy-dependencies -DoutputDirectory=lib` (and git-ignore `lib/`). In a multi-module build, keep the launcher in the directory that holds `target/classes` and `lib/`, and copy the sibling modules' jars into that `lib/`; running it from a module whose siblings are not on its classpath fails with `NoClassDefFoundError`.
 - **Load applications with `--import` or configuration.** One `--import` per class (`--import a.A,b.B` fails; write `--import a.A --import b.B`), or list them once in `application.properties`: `default.import.applications=a.A;b.B` (`;`-separated).
-- **`JAVA_HOME` must be set** for the `.cmd`; it stops with an error otherwise.
+- **JDK lookup.** Both scripts use `JAVA_HOME`, then a `jdk-17` folder in the project root, then `java` on `PATH`. If none is found they download Adoptium Temurin 17 into `<project>/jdk-17` (network needed; nothing is installed system-wide). Tell the user when this happens, and git-ignore `jdk-17/`.
+- **Exit status.** `bin/dispatcher` exits with status 1 when a CLI action throws, and 0 otherwise, so scripts and CI can rely on `$?` / `%ERRORLEVEL%`.
 - **`bin/` sits directly under the directory that holds `target/classes` and `lib/`.** The `.cmd` treats the parent of `bin/` as the root, so a `bin/` nested in the wrong directory puts the wrong classpath in front of `Dispatcher`.
 
 ## When to Activate
@@ -148,11 +149,14 @@ public String doLogin(Request<?, ?> request) throws ApplicationException {
         throw new ApplicationException("Invalid credentials");
     }
 
-    // Only set session after successful authentication
-    request.getSession().setAttribute("userId", userId);
+    // Only set session after successful authentication. Move the session to a new id first,
+    // so an id an attacker planted or saw before login becomes useless (session fixation).
+    request.regenerateSession().setAttribute("userId", userId);
     return "Logged in";
 }
 ```
+
+Session ids are always issued by the server; an id the client makes up is ignored and a new session is created. Call `regenerateSession()` whenever the privilege level changes (login, logout, role change), before the response headers are sent. It keeps the session's attributes and resends the `JSESSIONID` cookie.
 
 ### Native JSON Data Handling (Builder + Builders)
 ```java
@@ -304,7 +308,7 @@ bin/dispatcher start --import org.tinystruct.system.HttpServer --import com.exam
 ### Overloaded Tool Methods
 tinystruct supports overloaded methods for the same tool name in `MCPTool` (sharing the same tool name but accepting different parameter signatures).
 - **Schema Merging**: Input schemas of all overloads with the same name are dynamically merged into a unified JSON schema. Properties are unioned, and required properties are intersected (only fields required across *all* overloads remain marked mandatory).
-- **Execution Routing**: When executing a tool, the server iterates sequentially through the available overloaded methods, attempting execution. Each method's schema validation is performed first, and the first overload that validates against the provided arguments successfully executes. If no signature matches or succeeds, the framework throws an appropriate exception.
+- **Execution Routing**: The server binds the call to the first overload whose schema the arguments satisfy, then invokes only that method. Arguments bind by `@Argument` key name, not by position (the framework is compiled with `-parameters`; compile your tools with it too). An exception thrown by the method is reported to the caller as is; other overloads are not retried. If no overload binds, the call fails with an `MCPException`.
 
 ## Configuration
 
@@ -323,6 +327,12 @@ database.password=
 default.home.page=hello
 server.port=8080
 default.server.open_browser=true
+# Maximum HTTP worker threads (default 200)
+# default.server.threads.max=200
+# Maximum request body in bytes; larger bodies get 413 (default 4 MB)
+# default.http.max_content_length=4194304
+# 5xx responses carry details only in development; elsewhere the body is "Internal Server Error"
+# system.environment=development
 
 # Locale
 default.language=en_US
@@ -342,6 +352,8 @@ Access config values in your application:
 ```java
 String port = this.getConfiguration("server.port");
 ```
+
+`Settings.set(key, value)` and `remove(key)` change the in-memory values only. Call `saveProperties()` to write them back to the file; the write is atomic, and nothing is written when the file is inside a jar.
 
 ## Logging and Diagnostics
 
@@ -368,6 +380,14 @@ The framework includes a programmatic wrapper around `java.util.logging` (JUL) t
 | Action not found at runtime | Ensure class is imported via `--import` or listed in `application.properties`. |
 | CLI arg not visible | Pass with `--key value`; access via `getContext().getAttribute("--key")`. |
 | Two methods same path, wrong one fires | Set explicit `mode` (e.g., `HTTP_GET` vs `HTTP_POST`) to disambiguate. |
+| HTML from a template variable shows up as `&lt;b&gt;` text | Template variables are HTML-escaped by default. For markup your application built or sanitized, use `setVariable(new HtmlVariable(name, html), true)`. Never wrap user input. |
+| `setVariable(...)` with HTML escaping done by hand | Pass the raw text; the template escapes it. Escaping it yourself shows `&amp;lt;` to the user. |
+| `IllegalArgumentException: Unknown column` / `Invalid SQL identifier` / `Invalid SQL projection` | Identifiers are allow-listed. Use mapped column names in `setRequestFields`, `orderBy` and `findOneByKey`; put values in `?` parameters, never in the SQL text. |
+| Building `"... WHERE name = '" + input + "'"` | Use `?` placeholders with `findWith(where, params)` or `Condition.and("name = ?")` and pass the values as parameters. |
+| Login keeps the session id the browser had before login | Call `request.regenerateSession()` after authenticating and before writing the response; it keeps the attributes, issues a new id and resends the `JSESSIONID` cookie. |
+| An action returns 500 for "not found" | Throw `new ApplicationException("Not found", 404)`; the status you choose is kept. |
+| Large uploads fail with 413 | Raise `default.http.max_content_length` (bytes) in `application.properties`. |
+| A script or CI step ignores a failing `bin/dispatcher` call | It exits 1 on failure; check the exit code instead of parsing output. |
 
 ## Best Practices
 
