@@ -47,6 +47,7 @@ import java.rmi.RemoteException;
 import java.rmi.registry.LocateRegistry;
 import java.rmi.registry.Registry;
 import java.rmi.server.UnicastRemoteObject;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.time.LocalDate;
@@ -73,6 +74,8 @@ public class Dispatcher extends AbstractApplication implements RemoteDispatcher 
     public static final String OK = "OK!";
     private static final Logger logger = Logger.getLogger(Dispatcher.class.getName());
     private boolean virtualTerminal;
+    /** Set when a local command fails, so the launcher can exit with a non-zero status. */
+    private volatile boolean failed;
     private final EventDispatcher eventDispatcher = EventDispatcher.getInstance();
 
     /**
@@ -84,7 +87,10 @@ public class Dispatcher extends AbstractApplication implements RemoteDispatcher 
     public static void main(String[] args) throws RemoteException {
         try {
             DispatcherRunner runner = new DispatcherRunner();
-            runner.run(args);
+            int status = runner.run(args);
+            if (status != 0) {
+                System.exit(status);
+            }
         } catch (Exception e) {
             logger.log(Level.SEVERE, "Fatal error in dispatcher: " + e.getMessage(), e);
             System.exit(1);
@@ -110,10 +116,15 @@ public class Dispatcher extends AbstractApplication implements RemoteDispatcher 
             ApplicationManager.install(dispatcher, config);
         }
 
-        public void run(String[] args) throws RemoteException {
+        /**
+         * Runs the dispatcher.
+         *
+         * @return 0 on success, 1 when a local command failed
+         */
+        public int run(String[] args) throws RemoteException {
             if (args.length == 0) {
                 System.out.println(dispatcher.help());
-                return;
+                return 0;
             }
 
             parseArguments(args);
@@ -124,6 +135,7 @@ public class Dispatcher extends AbstractApplication implements RemoteDispatcher 
             handleRemoteConnection();
             installApplications();
             executeCommands();
+            return dispatcher.failed ? 1 : 0;
         }
 
         private Settings initializeConfiguration() {
@@ -477,6 +489,7 @@ public class Dispatcher extends AbstractApplication implements RemoteDispatcher 
                 System.out.println(output);
             }
         } catch (ApplicationException e) {
+            failed = true;
             logger.log(Level.SEVERE, e.getMessage(), e);
             if(e.getMessage().contains("ClassNotFoundException")) {
                 logger.info("""
@@ -686,7 +699,7 @@ public class Dispatcher extends AbstractApplication implements RemoteDispatcher 
     /**
      * Executes the given SQL statement, which may be an INSERT, UPDATE, DELETE, or DDL statement.
      */
-    @Action(value = "sql-execute", description = "Executes the given SQL statement, which may be an INSERT, UPDATE, DELETE, or DDL statement", options = {
+    @Action(value = "sql-execute", description = "Executes the given SQL statement or script; statements that return rows are printed. A script stops at the first failing statement; statements already run stay committed", options = {
             @Argument(key = "sql", description = "an SQL Data Manipulation Language (DML) statement, such as INSERT, UPDATE or DELETE; or an SQL statement that returns nothing, such as a DDL statement."),
             @Argument(key = "sql-file", description = "path to a SQL script file to execute")
     }, mode = Action.Mode.CLI)
@@ -702,105 +715,103 @@ public class Dispatcher extends AbstractApplication implements RemoteDispatcher 
             throw new ApplicationException("Either --sql or --sql-file parameter must be provided.");
         }
 
+        // Validate and split before connecting, so input errors never need a database.
+        List<String> statements = null;
+        if (filePath != null) {
+            Path scriptPath = Paths.get(filePath);
+            if (!Files.exists(scriptPath)) {
+                throw new ApplicationException("SQL script file not found: " + filePath);
+            }
+            String script;
+            try {
+                script = Files.readString(scriptPath, java.nio.charset.StandardCharsets.UTF_8);
+            } catch (IOException e) {
+                throw new ApplicationException("Error reading SQL script file: " + e.getMessage(), e);
+            }
+            statements = SQLScriptSplitter.split(script);
+        }
+
         try (DatabaseOperator operator = new DatabaseOperator()) {
             operator.disableSafeCheck();
 
             if (sql != null) {
-                if (operator.update(sql) > 0) {
-                    System.out.println("Done!");
+                try {
+                    PreparedStatement ps = operator.createPreparedStatement(sql, false);
+                    if (ps.execute()) {
+                        int rows = printResultSet(ps.getResultSet());
+                        System.out.println("Done! (" + rows + " row(s) returned)");
+                    } else {
+                        System.out.println("Done! (" + Math.max(ps.getUpdateCount(), 0) + " row(s) affected)");
+                    }
+                } catch (SQLException | ApplicationException e) {
+                    throw new ApplicationException("SQL statement failed: " + e.getMessage(), e);
                 }
-            } else if (filePath != null) {
-                File sqlFile = new File(filePath);
-                if (!sqlFile.exists()) {
-                    throw new ApplicationException("SQL script file not found: " + filePath);
-                }
+                return;
+            }
 
-                try (BufferedReader reader = new BufferedReader(new FileReader(sqlFile))) {
-                    StringBuilder script = new StringBuilder();
-                    String line;
-                    while ((line = reader.readLine()) != null) {
-                        // Skip comments and empty lines
-                        if (line.trim().startsWith("--") || line.trim().startsWith("//") || line.trim().isEmpty()) {
-                            continue;
-                        }
-                        script.append(line).append("\n");
+            for (int n = 1; n <= statements.size(); n++) {
+                String statement = statements.get(n - 1);
+                String preview = preview(statement);
+                try {
+                    PreparedStatement ps = operator.createPreparedStatement(statement, false);
+                    if (ps.execute()) {
+                        int rows = printResultSet(ps.getResultSet());
+                        System.out.println("Executed (" + rows + " row(s) returned): " + preview);
+                    } else {
+                        System.out.println("Executed (" + Math.max(ps.getUpdateCount(), 0) + " row(s) affected): " + preview);
                     }
-
-                    // Parse the script into individual statements respecting string quotes
-                    // and PostgreSQL dollar-quoting ($tag$...$tag$ or $$...$$).
-                    List<String> statements = new ArrayList<>();
-                    StringBuilder currentStmt = new StringBuilder();
-                    boolean inString = false;
-                    String dollarTag = null; // non-null when inside a dollar-quoted block
-
-                    String fullScript = script.toString();
-                    for (int i = 0; i < fullScript.length(); i++) {
-                        char c = fullScript.charAt(i);
-
-                        // --- Dollar-quoting detection (PostgreSQL) ---
-                        if (dollarTag != null) {
-                            // Inside a dollar-quoted block: look for the closing tag
-                            currentStmt.append(c);
-                            if (c == '$' && fullScript.startsWith(dollarTag, i - dollarTag.length() + 1)
-                                    && i >= dollarTag.length() - 1) {
-                                // Verify we matched the full closing tag
-                                String candidate = fullScript.substring(i - dollarTag.length() + 1, i + 1);
-                                if (candidate.equals(dollarTag)) {
-                                    dollarTag = null;
-                                }
-                            }
-                            continue;
-                        }
-
-                        if (c == '$' && !inString) {
-                            // Check for opening dollar-tag: $$ or $identifier$
-                            int tagEnd = fullScript.indexOf('$', i + 1);
-                            if (tagEnd > 0) {
-                                String candidate = fullScript.substring(i, tagEnd + 1);
-                                // Valid dollar-tag: $$ or $word$ (alphanumeric/underscore between $'s)
-                                if (candidate.equals("$$") || candidate.matches("\\$[A-Za-z_][A-Za-z0-9_]*\\$")) {
-                                    dollarTag = candidate;
-                                    currentStmt.append(candidate);
-                                    i = tagEnd; // skip past the opening tag
-                                    continue;
-                                }
-                            }
-                            currentStmt.append(c);
-                            continue;
-                        }
-
-                        if (c == '\'') {
-                            inString = !inString;
-                            currentStmt.append(c);
-                        } else if (c == ';' && !inString) {
-                            String statement = currentStmt.toString().trim();
-                            if (!statement.isEmpty()) {
-                                statements.add(statement);
-                            }
-                            currentStmt.setLength(0); // Reset for next statement
-                        } else {
-                            currentStmt.append(c);
-                        }
-                    }
-                    // Add any remaining statement
-                    if (currentStmt.toString().trim().length() > 0) {
-                        statements.add(currentStmt.toString().trim());
-                    }
-
-                    for (String statement : statements) {
-                        int affected = operator.update(statement);
-                        String preview = statement.length() > 100
-                                ? statement.substring(0, 100) + "..."
-                                : statement;
-                        System.out.println("Executed (" + affected + " row(s) affected): " + preview);
-                    }
-                    System.out.println("Script execution completed!");
-                } catch (IOException e) {
-                    throw new ApplicationException("Error reading SQL script file: " + e.getMessage(), e);
+                } catch (SQLException | ApplicationException e) {
+                    throw new ApplicationException("Statement " + n + " failed: " + e.getMessage()
+                            + System.lineSeparator() + "  " + preview, e);
                 }
             }
-        } catch (ApplicationException e) {
-            System.err.println(e.getCause() != null ? e.getCause().getMessage() : e.getMessage());
+            System.out.println("Script execution completed!");
+        }
+    }
+
+    /**
+     * Returns the first 100 characters of a statement, followed by {@code ...} when it is longer.
+     */
+    private static String preview(String statement) {
+        return statement.length() > 100 ? statement.substring(0, 100) + "..." : statement;
+    }
+
+    /**
+     * Prints a result set as a {@code |col|col|} table, the same layout as {@code sql-query}.
+     *
+     * @return the number of data rows printed
+     */
+    private static int printResultSet(ResultSet set) throws SQLException {
+        if (set == null) return 0;
+        try (set) {
+            int columnCount = set.getMetaData().getColumnCount();
+            String[] columns = new String[columnCount];
+            int[] maxItems = new int[columnCount];
+            for (int i = 0; i < columnCount; i++) {
+                columns[i] = set.getMetaData().getColumnName(i + 1);
+                maxItems[i] = columns[i].length();
+            }
+
+            List<String[]> list = new ArrayList<>();
+            list.add(columns);
+            while (set.next()) {
+                String[] data = new String[columnCount];
+                for (int i = 0; i < columnCount; i++) {
+                    Object field = set.getObject(i + 1);
+                    String fieldValue = (field == null ? "" : field.toString());
+                    data[i] = fieldValue;
+                    if (fieldValue.length() > maxItems[i]) maxItems[i] = fieldValue.length();
+                }
+                list.add(data);
+            }
+
+            list.forEach(item -> {
+                for (int i = 0; i < columnCount; i++) {
+                    System.out.print("|" + StringUtilities.rightPadding(item[i], maxItems[i], ' '));
+                }
+                System.out.println("|");
+            });
+            return list.size() - 1;
         }
     }
 
