@@ -946,6 +946,14 @@ public class HttpServer extends AbstractApplication implements Bootstrap {
 
                 // Handle query using request.query() method (like HttpRequestHandler)
                 String query = request.getParameter("q");
+                // With clean URLs enabled, /user/42 routes like /?q=user/42 when no q is given.
+                if ((query == null || query.isEmpty())
+                        && "enabled".equalsIgnoreCase(this.settings.get("default.url_rewrite"))) {
+                    String path = request.getPath();
+                    if (path != null && path.length() > 1) {
+                        query = path.substring(1);
+                    }
+                }
                 if (query != null && query.length() > 1) {
                     Method method = request.method();
                     Action.Mode mode = Action.Mode.fromName(method.name());
@@ -992,17 +1000,19 @@ public class HttpServer extends AbstractApplication implements Bootstrap {
 
             if (!response.isClosed()) {
                 byte[] bytes;
+                // Keep a Content-Type the action set; otherwise default to HTML.
+                boolean typeSet = response.get().getResponseHeaders().containsKey(Header.CONTENT_TYPE.name());
                 String contentType = "text/html; charset=UTF-8";
                 try {
                     if (message != null) {
                         if (message instanceof byte[]) {
                             bytes = (byte[]) message;
                         } else {
-                            response.setContentType(contentType);
+                            if (!typeSet) response.setContentType(contentType);
                             bytes = String.valueOf(message).getBytes(StandardCharsets.UTF_8);
                         }
                     } else {
-                        response.setContentType(contentType);
+                        if (!typeSet) response.setContentType(contentType);
                         bytes = "No response retrieved!".getBytes(StandardCharsets.UTF_8);
                     }
 
@@ -1027,7 +1037,9 @@ public class HttpServer extends AbstractApplication implements Bootstrap {
             Object result = ApplicationManager.call(settings.getOrDefault("default.home.page", "say/Praise the Lord."), context, Action.Mode.HTTP_GET);
             if (!response.isClosed()) {
                 try {
-                    response.setContentType("text/html; charset=UTF-8");
+                    if (!response.get().getResponseHeaders().containsKey(Header.CONTENT_TYPE.name())) {
+                        response.setContentType("text/html; charset=UTF-8");
+                    }
                     byte[] bytes = String.valueOf(result).getBytes(StandardCharsets.UTF_8);
                     response.setStatus(ResponseStatus.OK);
                     response.writeAndFlush(bytes);
