@@ -224,6 +224,21 @@ public final class ApplicationManager {
     }
 
     /**
+     * Return whether the action matched for {@code path} and {@code mode} is marked asynchronous.
+     *
+     * @param path Path of the action.
+     * @param mode Mode of the execution.
+     * @return {@code true} if a matching action exists with {@code isAsync = true}.
+     */
+    public static boolean isAsync(final String path, final Mode mode) {
+        if (path == null || path.trim().isEmpty()) {
+            return false;
+        }
+        Action action = ROUTE_REGISTRY_INSTANCE.getAction(path, mode);
+        return action != null && action.isAsync();
+    }
+
+    /**
      * Call an action with a specific context.
      *
      * @param path    Path of the action.
@@ -245,6 +260,20 @@ public final class ApplicationManager {
         }
 
         Action action = ROUTE_REGISTRY_INSTANCE.getAction(path, mode);
+        return execute(action, path, context, mode);
+    }
+
+    /**
+     * Execute a pre-resolved {@link Action} with the given context and mode.
+     *
+     * @param action  Resolved action (may be {@code null}, in which case a 404 is thrown).
+     * @param path    Path of the action.
+     * @param context Context for the action.
+     * @param mode    Mode of the execution.
+     * @return The result of the action execution.
+     * @throws ApplicationException If an error occurs during action execution.
+     */
+    public static Object execute(final Action action, final String path, final Context context, final Mode mode) throws ApplicationException {
         if (action == null) {
             throw new ApplicationException(
                     "No matching function found for path [" + path + "]. Ensure the path is correct and the function is public.", 404);

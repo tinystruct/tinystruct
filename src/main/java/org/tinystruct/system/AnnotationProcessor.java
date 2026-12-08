@@ -74,11 +74,7 @@ public class AnnotationProcessor {
 
                 // Register the action handler method
                 // Set the action in the action registry
-                if (mode != Action.Mode.DEFAULT) {
-                    this.actionRegistry.set(this.app, path, method, mode);
-                } else {
-                    this.actionRegistry.set(this.app, path, method);
-                }
+                this.actionRegistry.set(this.app, path, method, mode, actionAnnotation.isAsync());
             }
         }
     }

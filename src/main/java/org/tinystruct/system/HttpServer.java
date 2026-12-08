@@ -30,7 +30,7 @@ import org.tinystruct.http.*;
 
 import org.tinystruct.system.annotation.Action;
 import org.tinystruct.system.annotation.Argument;
-import org.tinystruct.system.util.StringUtilities;
+import org.tinystruct.system.util.ServerExecutorFactory;
 import io.jsonwebtoken.Claims;
 import io.jsonwebtoken.Jws;
 import io.jsonwebtoken.JwtException;
@@ -49,9 +49,6 @@ import java.text.ParseException;
 import java.text.SimpleDateFormat;
 import java.util.*;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.LinkedBlockingQueue;
-import java.util.concurrent.ThreadPoolExecutor;
-import java.util.concurrent.TimeUnit;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -86,6 +83,7 @@ public class HttpServer extends AbstractApplication implements Bootstrap {
             @Argument(key = "https.proxyHost", description = "Proxy host for https"),
             @Argument(key = "https.proxyPort", description = "Proxy port for https"),
             @Argument(key = "server-threads", description = "Number of server threads (default: 0 - uses system default)"),
+            @Argument(key = "server-virtual-threads", description = "Enable virtual threads (Java 21+, default: false)"),
             @Argument(key = "open-browser", description = "Open browser automatically")
     }, example = "bin/dispatcher start --import org.tinystruct.system.HttpServer --server-port 8080", mode = Action.Mode.CLI)
     @Override
@@ -136,6 +134,11 @@ public class HttpServer extends AbstractApplication implements Bootstrap {
                 serverThreads = Integer.parseInt(getContext().getAttribute("--server-threads").toString());
             }
 
+            if (getContext().getAttribute("--server-virtual-threads") != null) {
+                this.settings.set(ServerExecutorFactory.VIRTUAL_THREADS_KEY,
+                        getContext().getAttribute("--server-virtual-threads").toString());
+            }
+
             if (getContext().getAttribute("--open-browser") != null) {
                 openBrowser = Boolean.parseBoolean(getContext().getAttribute("--open-browser").toString());
             }
@@ -149,17 +152,10 @@ public class HttpServer extends AbstractApplication implements Bootstrap {
             // Create HTTP server
             server = com.sun.net.httpserver.HttpServer.create(new InetSocketAddress(webPort), 0);
 
-            // Bounded worker pool. An unbounded cached pool lets a burst of connections create a
-            // thread each; here excess work queues, and when the queue is full the accepting
-            // thread runs the task itself, which slows new connections down instead of failing.
-            int maxThreads = serverThreads > 0 ? serverThreads
-                    : Math.max(1, Integer.parseInt(this.settings.getOrDefault("default.server.threads.max", "200")));
-            ThreadPoolExecutor pool = new ThreadPoolExecutor(maxThreads, maxThreads, 60L, TimeUnit.SECONDS,
-                    new LinkedBlockingQueue<>(maxThreads * 8),
-                    new ThreadPoolExecutor.CallerRunsPolicy());
-            pool.allowCoreThreadTimeOut(true);
-            this.executor = pool;
-            server.setExecutor(pool);
+            // Use virtual threads when server.virtual_threads=true on Java 21+, otherwise a bounded worker pool.
+            this.executor = ServerExecutorFactory.createServerExecutor(
+                    this.settings, serverThreads, "tinystruct-http-", true);
+            server.setExecutor(this.executor);
 
             // Create context and set handler
             server.createContext("/", new DefaultHttpHandler(this.settings));
@@ -231,15 +227,7 @@ public class HttpServer extends AbstractApplication implements Bootstrap {
             started = false;
 
             if (executor != null) {
-                executor.shutdown();
-                try {
-                    if (!executor.awaitTermination(2, TimeUnit.SECONDS)) {
-                        executor.shutdownNow();
-                    }
-                } catch (InterruptedException e) {
-                    executor.shutdownNow();
-                    Thread.currentThread().interrupt();
-                }
+                ServerExecutorFactory.shutdownQuietly(executor, 2);
                 executor = null;
             }
 

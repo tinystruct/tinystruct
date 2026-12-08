@@ -203,6 +203,8 @@ public class JWTManager {
 
         // Initialize the JWT parser
         JwtParserBuilder parser = Jwts.parser();
+        // Disable built-in JWT compression codecs (DEF/GZIP) to mitigate unbounded decompression (CVE-2026-142242)
+        parser.zip().clear().and();
 
         // Set the signing key for the parser
         if (this.verifyKey != null) {

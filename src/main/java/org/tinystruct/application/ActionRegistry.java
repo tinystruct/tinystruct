@@ -124,10 +124,26 @@ public final class ActionRegistry {
      * @param mode   The mode name
      */
     public void set(final Application app, final String path, final Method method, final Mode mode) {
+        org.tinystruct.system.annotation.Action actionAnnotation = method != null
+                ? method.getAnnotation(org.tinystruct.system.annotation.Action.class)
+                : null;
+        this.set(app, path, method, mode, actionAnnotation != null && actionAnnotation.isAsync());
+    }
+
+    /**
+     * Register a method with a specific URL pattern, method, mode, and async execution flag.
+     *
+     * @param app     The Application instance
+     * @param path    The URL pattern
+     * @param method  The method
+     * @param mode    The mode name
+     * @param isAsync Whether the action should be executed asynchronously off the server event loop
+     */
+    public void set(final Application app, final String path, final Method method, final Mode mode, final boolean isAsync) {
         validateParameters(path, method);
         paths.add(path);
         storeCommandLine(app, path);
-        initializePattern(app, path, method, mode);
+        initializePattern(app, path, method, mode, isAsync);
     }
 
     /**
@@ -336,6 +352,22 @@ public final class ActionRegistry {
      * @param mode   The execution mode
      */
     private void initializePattern(Application app, String path, Method method, Mode mode) {
+        org.tinystruct.system.annotation.Action actionAnnotation = method != null
+                ? method.getAnnotation(org.tinystruct.system.annotation.Action.class)
+                : null;
+        initializePattern(app, path, method, mode, actionAnnotation != null && actionAnnotation.isAsync());
+    }
+
+    /**
+     * Initialize URL patterns based on the registered methods in the Application class.
+     *
+     * @param app     The Application instance
+     * @param path    The URL pattern
+     * @param method  The method
+     * @param mode    The execution mode
+     * @param isAsync Whether the action should be executed asynchronously
+     */
+    private void initializePattern(Application app, String path, Method method, Mode mode, boolean isAsync) {
         Class<?> clazz = app.getClass();
         String group = extractGroupFromPath(path);
 
@@ -356,6 +388,7 @@ public final class ActionRegistry {
                             handle, method.getName(), method.getReturnType(),
                             types, patternBuilder.getPriority(), mode);
                     action.setGenericParameterTypes(method.getGenericParameterTypes());
+                    action.setAsync(isAsync);
                     list.add(action);
                     return list;
                 });

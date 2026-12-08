@@ -3,12 +3,16 @@ package org.tinystruct.http.security;
 import io.jsonwebtoken.Claims;
 import io.jsonwebtoken.ExpiredJwtException;
 import io.jsonwebtoken.Jws;
+import io.jsonwebtoken.Jwts;
 import io.jsonwebtoken.MalformedJwtException;
+import io.jsonwebtoken.UnsupportedJwtException;
+import io.jsonwebtoken.security.Keys;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.tinystruct.data.component.Builder;
 
 import java.time.ZoneId;
+import java.util.Base64;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -157,5 +161,17 @@ public class JWTManagerTest {
                 () -> jwtManager.parseToken("invalid.token"));
         assertFalse(ex.getMessage().contains("Token validation failed"),
                 "Guard message should not appear when guard is disabled");
+    }
+
+    @Test
+    public void testCompressedJwtIsRejected() {
+        String compressedToken = Jwts.builder()
+                .subject(SUBJECT)
+                .claim("role", "admin")
+                .compressWith(Jwts.ZIP.DEF)
+                .signWith(Keys.hmacShaKeyFor(Base64.getEncoder().encode(SECRET.getBytes())))
+                .compact();
+
+        assertThrows(UnsupportedJwtException.class, () -> jwtManager.parseToken(compressedToken));
     }
 }

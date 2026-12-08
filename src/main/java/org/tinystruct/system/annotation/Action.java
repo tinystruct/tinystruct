@@ -18,6 +18,8 @@ public @interface Action {
 
     Mode mode() default Mode.DEFAULT; // Mark the functionality only available to the specified mode
 
+    boolean isAsync() default false; // Execute the action asynchronously off the server event loop
+
     enum Mode {
         CLI("CLI"),
         HTTP_GET("GET"),

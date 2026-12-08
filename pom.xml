@@ -50,6 +50,7 @@
             <groupId>io.lettuce</groupId>
             <artifactId>lettuce-core</artifactId>
             <version>${lettuce.version}</version>
+            <optional>true</optional>
             <exclusions>
                 <exclusion>
                     <groupId>org.slf4j</groupId>
@@ -143,11 +144,11 @@
 
     <dependencyManagement>
         <dependencies>
-            <!-- Netty BOM to align all netty versions and patch CVEs in 4.2.13.Final -->
+            <!-- Netty BOM to align all netty versions and patch Netty CVEs up through 4.2.21.Final -->
             <dependency>
                 <groupId>io.netty</groupId>
                 <artifactId>netty-bom</artifactId>
-                <version>4.2.18.Final</version>
+                <version>4.2.21.Final</version>
                 <type>pom</type>
                 <scope>import</scope>
             </dependency>

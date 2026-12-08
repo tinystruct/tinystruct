@@ -51,6 +51,7 @@ public class Action implements org.tinystruct.application.Method<Object> {
     private final Class<?> returnType;
     private final int priority;
     private Mode mode;
+    private boolean async;
     private String pathRule;
     private Object[] args = new Object[]{};
 
@@ -103,6 +104,7 @@ public class Action implements org.tinystruct.application.Method<Object> {
         this.method = action.getMethod();
         this.methodHandle = action.getMethodHandle();
         this.mode = action.getMode();
+        this.async = action.isAsync();
         this.parameterTypes = action.getParameterTypes();
         this.genericParameterTypes = action.getGenericParameterTypes();
         this.pathRule = action.getPathRule();
@@ -130,6 +132,14 @@ public class Action implements org.tinystruct.application.Method<Object> {
     public Action(int id, Application app, String pathRule, MethodHandle methodHandle, String method, Class<?> returnType, Class<?>[] parameterTypes, int priority, Mode mode) {
         this(id, app, pathRule, methodHandle, method, returnType, parameterTypes, priority);
         this.mode = mode;
+    }
+
+    /**
+     * Constructs a new Action instance with the specified configuration parameters, mode, and async flag.
+     */
+    public Action(int id, Application app, String pathRule, MethodHandle methodHandle, String method, Class<?> returnType, Class<?>[] parameterTypes, int priority, Mode mode, boolean async) {
+        this(id, app, pathRule, methodHandle, method, returnType, parameterTypes, priority, mode);
+        this.async = async;
     }
 
     /**
@@ -500,6 +510,14 @@ public class Action implements org.tinystruct.application.Method<Object> {
 
     public Mode getMode() {
         return mode;
+    }
+
+    public boolean isAsync() {
+        return async;
+    }
+
+    public void setAsync(boolean async) {
+        this.async = async;
     }
 
 }
