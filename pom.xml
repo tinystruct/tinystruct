@@ -19,6 +19,8 @@
     </licenses>
     <scm>
         <url>https://github.com/tinystruct/tinystruct</url>
+        <connection>scm:git:https://github.com/tinystruct/tinystruct.git</connection>
+        <developerConnection>scm:git:ssh://git@github.com/tinystruct/tinystruct.git</developerConnection>
     </scm>
     <developers>
         <developer>
