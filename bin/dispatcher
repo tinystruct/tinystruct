@@ -27,6 +27,25 @@ cd "$ROOT" || exit
 # UTF-8 end to end so non-ASCII text (e.g. Chinese) is not garbled on non-UTF-8 locales
 JAVA_OPTS="-Dfile.encoding=UTF-8 -Dsun.stdout.encoding=UTF-8 -Dsun.stderr.encoding=UTF-8"
 
+# Strip launcher-only flags before building JAVA_OPTS and forwarding "$@"
+UPGRADE_JDK=false
+SKIP_JDK_CHECK=false
+if [ "${TINYSTRUCT_SKIP_JDK_CHECK:-}" = "1" ] || [ "${TINYSTRUCT_SKIP_JDK_CHECK:-}" = "true" ]; then
+    SKIP_JDK_CHECK=true
+fi
+
+argc=$#
+for arg in "$@"; do
+    if [ "$arg" = "--upgrade-jdk" ]; then
+        UPGRADE_JDK=true
+    elif [ "$arg" = "--skip-jdk-check" ]; then
+        SKIP_JDK_CHECK=true
+    else
+        set -- "$@" "$arg"
+    fi
+done
+shift "$argc"
+
 # Arguments initialization
 args=""
 
@@ -144,9 +163,12 @@ if [ -z "$JAVA_HOME" ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# Ensure a JDK is available. If none is found, download Temurin 17 into
-# $ROOT/jdk-17 (no profile or system changes) and use it for this run.
+# Ensure a JDK is available and recommend JDK 21+ for virtual threads.
+# Lookup: JAVA_HOME, java on PATH, then $ROOT/jdk-21 or $ROOT/jdk-17.
+# Installs Temurin 21 LTS into $ROOT/jdk-21 on demand or when no JDK is found.
 # ---------------------------------------------------------------------------
+TARGET_JDK_MAJOR=21
+
 install_local_jdk() {
   case "`uname -m`" in
     x86_64|amd64) jdk_arch="x64" ;;
@@ -155,12 +177,12 @@ install_local_jdk() {
   esac
   if $darwin; then jdk_os="mac"; else jdk_os="linux"; fi
 
-  jdk_url="https://api.adoptium.net/v3/binary/latest/17/ga/$jdk_os/$jdk_arch/jdk/hotspot/normal/eclipse"
+  jdk_url="https://api.adoptium.net/v3/binary/latest/${TARGET_JDK_MAJOR}/ga/$jdk_os/$jdk_arch/jdk/hotspot/normal/eclipse"
   jdk_tmp="$ROOT/.jdk-install.$$"
   rm -rf "$jdk_tmp"
   mkdir -p "$jdk_tmp" || return 1
 
-  echo "JDK not found. Downloading OpenJDK 17 (Temurin) to $ROOT/jdk-17 ..."
+  echo "Downloading OpenJDK ${TARGET_JDK_MAJOR} (Temurin) to $ROOT/jdk-${TARGET_JDK_MAJOR} ..."
   if command -v curl >/dev/null 2>&1; then
     curl -fsSL "$jdk_url" -o "$jdk_tmp/jdk.tar.gz" || { rm -rf "$jdk_tmp"; return 1; }
   elif command -v wget >/dev/null 2>&1; then
@@ -175,39 +197,78 @@ install_local_jdk() {
   jdk_dir="$(ls -d "$jdk_tmp"/*/ 2>/dev/null | head -n 1)"
   if [ -z "$jdk_dir" ]; then rm -rf "$jdk_tmp"; return 1; fi
 
-  rm -rf "$ROOT/jdk-17"
-  mv "${jdk_dir%/}" "$ROOT/jdk-17" || { rm -rf "$jdk_tmp"; return 1; }
+  rm -rf "$ROOT/jdk-${TARGET_JDK_MAJOR}"
+  mv "${jdk_dir%/}" "$ROOT/jdk-${TARGET_JDK_MAJOR}" || { rm -rf "$jdk_tmp"; return 1; }
   rm -rf "$jdk_tmp"
-  echo "OpenJDK 17 installed to $ROOT/jdk-17"
+  echo "OpenJDK ${TARGET_JDK_MAJOR} installed to $ROOT/jdk-${TARGET_JDK_MAJOR}"
+}
+
+local_jdk21_home() {
+  if [ -x "$ROOT/jdk-21/bin/java" ]; then
+    echo "$ROOT/jdk-21"
+  elif [ -x "$ROOT/jdk-21/Contents/Home/bin/java" ]; then
+    echo "$ROOT/jdk-21/Contents/Home"
+  fi
 }
 
 local_jdk_home() {
-  if [ -x "$ROOT/jdk-17/bin/java" ]; then
+  local_21="`local_jdk21_home`"
+  if [ -n "$local_21" ]; then
+    echo "$local_21"
+  elif [ -x "$ROOT/jdk-17/bin/java" ]; then
     echo "$ROOT/jdk-17"
   elif [ -x "$ROOT/jdk-17/Contents/Home/bin/java" ]; then
     echo "$ROOT/jdk-17/Contents/Home"
   fi
 }
 
-jdk_usable=false
-if [ -n "$JAVA_HOME" ] && [ -x "$JAVA_HOME/bin/java" ]; then
-  jdk_usable=true
-elif [ -z "$JAVA_HOME" ] && command -v java >/dev/null 2>&1 && java -version >/dev/null 2>&1; then
-  jdk_usable=true
-fi
+detect_java_major() {
+  "$1" -version 2>&1 | awk -F '"' '/version/ {
+    v = $2
+    if (v ~ /^1\./) { split(v, a, "."); print a[2] }
+    else { split(v, a, /[._-]/); print a[1] }
+    exit
+  }'
+}
 
-if ! $jdk_usable; then
-  JAVA_HOME="`local_jdk_home`"
+if $UPGRADE_JDK; then
+  JAVA_HOME="`local_jdk21_home`"
   if [ -z "$JAVA_HOME" ]; then
-    install_local_jdk || { echo "Error: automatic JDK installation failed. Please install JDK 17+ and set JAVA_HOME." >&2; exit 1; }
-    JAVA_HOME="`local_jdk_home`"
+    install_local_jdk || { echo "Error: automatic JDK 21 upgrade failed. Please install JDK 21+ manually and set JAVA_HOME." >&2; exit 1; }
+    JAVA_HOME="`local_jdk21_home`"
   fi
   if [ -z "$JAVA_HOME" ]; then
-    echo "Error: JDK installation did not produce a usable java executable." >&2
+    echo "Error: JDK 21 installation did not produce a usable java executable." >&2
     exit 1
   fi
   export JAVA_HOME
-  JAVACMD=""
+  JAVACMD="$JAVA_HOME/bin/java"
+  if [ "$#" -eq 0 ]; then
+    echo "OpenJDK 21 is ready at $JAVA_HOME"
+    exit 0
+  fi
+else
+  jdk_usable=false
+  if [ -n "$JAVA_HOME" ] && [ -x "$JAVA_HOME/bin/java" ]; then
+    jdk_usable=true
+  elif [ -z "$JAVA_HOME" ] && command -v java >/dev/null 2>&1 && java -version >/dev/null 2>&1; then
+    jdk_usable=true
+  fi
+
+  if ! $jdk_usable; then
+    JAVA_HOME="`local_jdk_home`"
+    if [ -z "$JAVA_HOME" ]; then
+      echo "JDK not found."
+      install_local_jdk || { echo "Error: automatic JDK installation failed. Please install JDK 21+ (or 17+) and set JAVA_HOME." >&2; exit 1; }
+      JAVA_HOME="`local_jdk_home`"
+    fi
+    if [ -z "$JAVA_HOME" ]; then
+      echo "Error: JDK installation did not produce a usable java executable." >&2
+      exit 1
+    fi
+    export JAVA_HOME
+    JAVACMD=""
+  fi
 fi
 
 if [ -z "$JAVACMD" ] ; then
@@ -227,6 +288,54 @@ if [ ! -x "$JAVACMD" ] ; then
   echo "Error: JAVA_HOME is not defined correctly." >&2
   echo "  We cannot execute $JAVACMD" >&2
   exit 1
+fi
+
+# JDK 21+ from JAVA_HOME or PATH is used as is. An older (or unrecognized) JDK is replaced by
+# $ROOT/jdk-21 when that folder exists; otherwise the user is offered an upgrade once.
+JDK_DECLINED_MARKER="$ROOT/.jdk-upgrade-declined"
+if ! $UPGRADE_JDK; then
+  local_21="`local_jdk21_home`"
+  JAVA_MAJOR=0
+  if [ -n "$local_21" ] || ! $SKIP_JDK_CHECK; then
+    JAVA_MAJOR="`detect_java_major "$JAVACMD"`"
+    case "$JAVA_MAJOR" in
+      ''|*[!0-9]*) JAVA_MAJOR=0 ;;
+    esac
+  fi
+  if [ "$JAVA_MAJOR" -lt "$TARGET_JDK_MAJOR" ]; then
+    if [ -n "$local_21" ]; then
+      JAVA_HOME="$local_21"
+      export JAVA_HOME
+      JAVACMD="$JAVA_HOME/bin/java"
+    elif ! $SKIP_JDK_CHECK && [ "$JAVA_MAJOR" -gt 0 ]; then
+      if [ ! -f "$JDK_DECLINED_MARKER" ] && [ -t 0 ] && [ -t 1 ]; then
+        echo "Notice: Detected JDK $JAVA_MAJOR. Virtual threads (server.virtual_threads=true) require JDK 21+."
+        printf "Upgrade to local OpenJDK 21 in %s/jdk-21 now? [y/N]: " "$ROOT"
+        read -r jdk_upgrade_reply
+        case "$jdk_upgrade_reply" in
+          [Yy]|[Yy][Ee][Ss])
+            if install_local_jdk; then
+              local_21="`local_jdk21_home`"
+              if [ -n "$local_21" ]; then
+                JAVA_HOME="$local_21"
+                export JAVA_HOME
+                JAVACMD="$JAVA_HOME/bin/java"
+              fi
+            else
+              echo "Warning: JDK 21 upgrade failed. Continuing with JDK $JAVA_MAJOR; you can retry later with: bin/dispatcher --upgrade-jdk" >&2
+            fi
+            ;;
+          *)
+            # Remember the answer so the question is not repeated on every run
+            : > "$JDK_DECLINED_MARKER" 2>/dev/null
+            echo "Continuing with JDK $JAVA_MAJOR. You will not be asked again; upgrade later with: bin/dispatcher --upgrade-jdk"
+            ;;
+        esac
+      else
+        echo "Notice: Running on JDK $JAVA_MAJOR. Virtual threads require JDK 21+; run 'bin/dispatcher --upgrade-jdk' to upgrade." >&2
+      fi
+    fi
+  fi
 fi
 
 if [ -z "$JAVA_HOME" ] ; then

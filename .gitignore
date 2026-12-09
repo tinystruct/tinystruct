@@ -10,6 +10,10 @@ _
 .claude/
 .vscode/
 jdk-17/
+jdk-21/
+.jdk-install*/
+.jdk-upgrade-declined
 .lock
 .*.drawio.bkp
 *.log
+/framewok-review.md
