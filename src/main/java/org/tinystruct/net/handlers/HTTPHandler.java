@@ -92,18 +92,62 @@ public class HTTPHandler implements URLHandler {
     }
 
     /**
-     * Builds an HttpClient with proxy and redirect settings derived from the
-     * request.
+     * Maximum number of distinct client configurations kept in {@link #CLIENTS}.
+     */
+    private static final int MAX_CACHED_CLIENTS = 32;
+
+    /**
+     * Shared HttpClient instances, one per distinct configuration. HttpClient is
+     * thread-safe and owns a connection pool and a selector thread, so reusing it
+     * keeps connections alive across requests and avoids creating a new thread and
+     * TLS handshake per call. The cache is static because callers usually create a
+     * new HTTPHandler per request. Least recently used entries are evicted once the
+     * limit is reached; an evicted client is released when no request still uses it.
+     */
+    private static final Map<ClientKey, HttpClient> CLIENTS =
+            Collections.synchronizedMap(new LinkedHashMap<>(16, 0.75f, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<ClientKey, HttpClient> eldest) {
+                    return size() > MAX_CACHED_CLIENTS;
+                }
+            });
+
+    /**
+     * The settings that are fixed when an HttpClient is built.
+     */
+    private record ClientKey(int connectTimeout, boolean followRedirects, Proxy proxy) {
+    }
+
+    /**
+     * Returns a shared HttpClient with the proxy, redirect and connect-timeout
+     * settings derived from the request, building it on first use.
      */
     private HttpClient buildClient(URLRequest request) {
+        ClientKey key = new ClientKey(request.getConnectTimeout(), this.followRedirects, resolveProxy(request));
+        return CLIENTS.computeIfAbsent(key, HTTPHandler::newClient);
+    }
+
+    private static HttpClient newClient(ClientKey key) {
         HttpClient.Builder builder = HttpClient.newBuilder()
-                .connectTimeout(Duration.ofMillis(request.getConnectTimeout()));
+                .connectTimeout(Duration.ofMillis(key.connectTimeout()));
 
         // Follow redirects
-        builder.followRedirects(this.followRedirects
+        builder.followRedirects(key.followRedirects()
                 ? HttpClient.Redirect.NORMAL
                 : HttpClient.Redirect.NEVER);
 
+        if (key.proxy() != null) {
+            builder.proxy(ProxySelector.of((InetSocketAddress) key.proxy().address()));
+        }
+
+        return builder.build();
+    }
+
+    /**
+     * Returns the proxy set in the request, or the one configured in the system
+     * properties, or null when neither is set.
+     */
+    private static Proxy resolveProxy(URLRequest request) {
         // Proxy: use the one set in the request or autodetect from system properties
         Proxy proxy = request.getProxy();
         if (proxy == null) {
@@ -118,12 +162,7 @@ public class HTTPHandler implements URLHandler {
             }
         }
 
-        if (proxy != null) {
-            InetSocketAddress proxyAddress = (InetSocketAddress) proxy.address();
-            builder.proxy(ProxySelector.of(proxyAddress));
-        }
-
-        return builder.build();
+        return proxy;
     }
 
     /**
