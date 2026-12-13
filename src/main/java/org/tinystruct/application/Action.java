@@ -23,6 +23,7 @@ import org.tinystruct.http.Response;
 import org.tinystruct.system.annotation.Action.Mode;
 
 import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodType;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.ParameterizedType;
 import java.lang.reflect.Type;
@@ -40,20 +41,52 @@ import static org.tinystruct.http.Constants.HTTP_RESPONSE;
  */
 public class Action implements org.tinystruct.application.Method<Object> {
     public static final int MAX_ARGUMENTS = 10;
+    /** Shared empty argument array reused by zero-argument actions to avoid per-request allocations. */
+    private static final Object[] EMPTY_ARGS = new Object[0];
+    /*
+     * Pre-classified parameter kind tags computed once at action registration time so request
+     * dispatch can switch on a byte instead of performing repeated reflection/assignability checks.
+     */
+    private static final byte PARAM_OTHER = 0;
+    private static final byte PARAM_REQUEST = 1;
+    private static final byte PARAM_RESPONSE = 2;
+    private static final byte PARAM_INT = 3;
+    private static final byte PARAM_LONG = 4;
+    private static final byte PARAM_STRING = 5;
+    private static final byte PARAM_BOOLEAN = 6;
+    private static final byte PARAM_DOUBLE = 7;
+    private static final byte PARAM_FLOAT = 8;
+    private static final byte PARAM_SHORT = 9;
+    private static final byte PARAM_BYTE = 10;
+    private static final byte PARAM_CHAR = 11;
+
     private static final Logger logger = Logger.getLogger(Action.class.getName());
     private final int id;
-    private final Pattern pattern;
+    private Pattern pattern;
     private final Application app;
     private final String method;
     private final MethodHandle methodHandle;
+    /**
+     * Pre-adapted MethodHandle with a fixed exact signature (0-3 Object args or Object[] spreader)
+     * so invocation uses {@code invokeExact} instead of dynamic {@code invokeWithArguments}.
+     */
+    private final MethodHandle adaptedInvoker;
     private final Class<?>[] parameterTypes;
+    /** Pre-classified parameter kinds parallel to {@link #parameterTypes}. */
+    private final byte[] paramKinds;
+    /** Cached check for whether {@link #returnType} is {@code void}. */
+    private final boolean voidReturn;
+    /** Non-null literal path (without leading slash) when {@link #pathRule} has no regex constructs. */
+    private String staticPath;
+    /** Non-null literal prefix ending with {@code '/'} when {@link #pathRule} is {@code ^/?prefix/(-?\d+)$}. */
+    private String intSuffixPrefix;
     private Type[] genericParameterTypes;
     private final Class<?> returnType;
     private final int priority;
     private Mode mode;
     private boolean async;
     private String pathRule;
-    private Object[] args = new Object[]{};
+    private Object[] args = EMPTY_ARGS;
 
     /**
      * Constructs a new Action instance with the specified configuration parameters.
@@ -76,11 +109,13 @@ public class Action implements org.tinystruct.application.Method<Object> {
         this.app = app;
         this.id = id;
         this.returnType = returnType;
+        this.voidReturn = returnType != null && returnType.isAssignableFrom(Void.TYPE);
         this.method = method;
         this.methodHandle = methodHandle;
         this.parameterTypes = parameterTypes;
-        this.pathRule = pathRule;
-        this.pattern = Pattern.compile(pathRule);
+        this.paramKinds = classifyParams(parameterTypes);
+        this.adaptedInvoker = adaptHandle(methodHandle, parameterTypes);
+        this.applyPathRule(pathRule);
         this.priority = priority;
         this.mode = Mode.DEFAULT;
     }
@@ -101,14 +136,19 @@ public class Action implements org.tinystruct.application.Method<Object> {
         this.args = args;
         this.id = action.getId();
         this.returnType = action.getReturnType();
+        this.voidReturn = action.voidReturn;
         this.method = action.getMethod();
         this.methodHandle = action.getMethodHandle();
+        this.adaptedInvoker = action.adaptedInvoker;
         this.mode = action.getMode();
         this.async = action.isAsync();
         this.parameterTypes = action.getParameterTypes();
+        this.paramKinds = action.paramKinds;
         this.genericParameterTypes = action.getGenericParameterTypes();
         this.pathRule = action.getPathRule();
         this.pattern = action.getPattern();
+        this.staticPath = action.staticPath;
+        this.intSuffixPrefix = action.intSuffixPrefix;
         this.priority = action.getPriority();
     }
 
@@ -211,7 +251,18 @@ public class Action implements org.tinystruct.application.Method<Object> {
      * @param path The URL pattern to set.
      */
     public void setPathRule(String path) {
+        this.applyPathRule(path);
+    }
+
+    /**
+     * Stores the path rule and recomputes everything derived from it (the compiled pattern and the
+     * static and integer-suffix fast paths), so they never disagree with the rule.
+     */
+    private void applyPathRule(String path) {
         this.pathRule = path;
+        this.pattern = Pattern.compile(path);
+        this.staticPath = extractStaticPath(path);
+        this.intSuffixPrefix = this.staticPath == null ? extractIntSuffixPrefix(path) : null;
     }
 
     /**
@@ -230,29 +281,60 @@ public class Action implements org.tinystruct.application.Method<Object> {
                 app = this.app;
             }
 
-            Object[] arguments;
-            Class<?>[] types = this.getParameterTypes();
-            if (types.length > 0) {
-                try {
-                    arguments = getArguments(app, args, types, context);
-                } catch (ApplicationRuntimeException e) {
-                    // Malformed client input (e.g. an out-of-range number): a 400 with a generic
-                    // message. The parser's own message stays in the log, not in the response.
-                    logger.fine("Argument conversion failed for " + method + ": " + e.getMessage());
-                    ApplicationException badRequest = new ApplicationException("Bad request: invalid argument.", 400);
-                    badRequest.initCause(e);
-                    throw badRequest;
+            /*
+             * Resolve and convert action arguments inside a dedicated try/catch so only argument
+             * conversion failures map to HTTP 400. Method invocation runs outside this block so an
+             * ApplicationRuntimeException thrown by action code (e.g. DB failure, missing template)
+             * propagates as a 500 carrying the method name and message.
+             */
+            int paramCount = this.parameterTypes.length;
+            Object[] callArgs;
+            try {
+                if (adaptedInvoker != null) {
+                    callArgs = paramCount == 0 ? EMPTY_ARGS : resolveAllParams(args, context);
+                } else {
+                    callArgs = paramCount > 0 ? getArguments(app, args, this.parameterTypes, context) : new Object[]{app};
                 }
-            } else {
-                arguments = new Object[]{app};
+            } catch (ApplicationRuntimeException e) {
+                // Malformed client input (e.g. an out-of-range number): a 400 with a generic
+                // message. The parser's own message stays in the log, not in the response.
+                logger.fine("Argument conversion failed for " + method + ": " + e.getMessage());
+                ApplicationException badRequest = new ApplicationException("Bad request: invalid argument.", 400);
+                badRequest.initCause(e);
+                throw badRequest;
             }
 
             try {
-                // Dynamically invoke the method with resolved arguments.
-                Object result = methodHandle.invokeWithArguments(arguments);
+                /*
+                 * Dispatch through the pre-adapted exact MethodHandle: 0-3 parameters are passed
+                 * individually, 4+ through the pre-built Object[] spreader. This avoids the
+                 * MethodHandle.invokeWithArguments overhead on every call.
+                 */
+                Object result;
+                if (adaptedInvoker != null) {
+                    switch (paramCount) {
+                        case 0:
+                            result = adaptedInvoker.invokeExact(app);
+                            break;
+                        case 1:
+                            result = adaptedInvoker.invokeExact(app, callArgs[0]);
+                            break;
+                        case 2:
+                            result = adaptedInvoker.invokeExact(app, callArgs[0], callArgs[1]);
+                            break;
+                        case 3:
+                            result = adaptedInvoker.invokeExact(app, callArgs[0], callArgs[1], callArgs[2]);
+                            break;
+                        default:
+                            result = adaptedInvoker.invokeExact(app, callArgs);
+                            break;
+                    }
+                } else {
+                    result = methodHandle.invokeWithArguments(callArgs);
+                }
 
                 // Handle void return type specifically.
-                if (this.getReturnType().isAssignableFrom(Void.TYPE)) {
+                if (this.voidReturn) {
                     app.destroy(); // Trigger destruction logic if applicable.
                     if (!app.isTemplateRequired()) return null;
                     return app.toString();
@@ -275,6 +357,289 @@ public class Action implements org.tinystruct.application.Method<Object> {
 
         logger.warning("Unsupported Operation.");
         throw new UnsupportedOperationException();
+    }
+
+    /**
+     * Resolves and converts a single action parameter at {@code paramIndex}, pulling
+     * {@link Request}/{@link Response} from the active {@link Context} or converting the
+     * corresponding URL path argument according to its pre-classified {@link #paramKinds} tag.
+     *
+     * @param paramIndex index in {@link #parameterTypes}
+     * @param dataIndex  index in the extracted path {@code args} array
+     * @param args       extracted path arguments
+     * @param context    current request context
+     * @return the resolved argument value ready for {@code invokeExact}
+     */
+    private Object resolveParam(int paramIndex, int dataIndex, Object[] args, Context context) {
+        byte kind = paramKinds[paramIndex];
+        if (kind == PARAM_REQUEST) {
+            return context != null ? context.getAttribute(HTTP_REQUEST) : null;
+        }
+        if (kind == PARAM_RESPONSE) {
+            return context != null ? context.getAttribute(HTTP_RESPONSE) : null;
+        }
+        Object arg = (args != null && dataIndex < args.length) ? args[dataIndex] : null;
+        if (arg == null) {
+            return null;
+        }
+        try {
+            switch (kind) {
+                case PARAM_STRING:
+                    return arg instanceof String ? arg : String.valueOf(arg);
+                case PARAM_INT:
+                    return arg instanceof Integer ? arg : Integer.parseInt(String.valueOf(arg));
+                case PARAM_LONG:
+                    return arg instanceof Long ? arg : Long.parseLong(String.valueOf(arg));
+                case PARAM_BOOLEAN:
+                    return arg instanceof Boolean ? arg : Boolean.parseBoolean(String.valueOf(arg));
+                case PARAM_DOUBLE:
+                    return arg instanceof Double ? arg : Double.parseDouble(String.valueOf(arg));
+                case PARAM_FLOAT:
+                    return arg instanceof Float ? arg : Float.parseFloat(String.valueOf(arg));
+                case PARAM_SHORT:
+                    return arg instanceof Short ? arg : Short.parseShort(String.valueOf(arg));
+                case PARAM_BYTE:
+                    return arg instanceof Byte ? arg : Byte.parseByte(String.valueOf(arg));
+                case PARAM_CHAR: {
+                    String s = String.valueOf(arg);
+                    return s.isEmpty() ? '\u0000' : s.charAt(0);
+                }
+                default: {
+                    Class<?> targetType = this.parameterTypes[paramIndex];
+                    Type genericType = genericParameterTypes != null
+                            && genericParameterTypes.length == this.parameterTypes.length
+                            ? genericParameterTypes[paramIndex] : targetType;
+                    return convertArgument(arg, targetType, genericType);
+                }
+            }
+        } catch (ApplicationRuntimeException e) {
+            throw e;
+        } catch (Exception e) {
+            throw new ApplicationRuntimeException("Error converting argument: " + arg, e);
+        }
+    }
+
+    /**
+     * Resolves all parameters into an {@code Object[]} for actions with 4 or more parameters
+     * invoked through the pre-built spreader handle.
+     *
+     * @param args    extracted path arguments
+     * @param context current request context
+     * @return array of resolved parameter values
+     */
+    private Object[] resolveAllParams(Object[] args, Context context) {
+        int n = this.parameterTypes.length;
+        Object[] out = new Object[n];
+        int dataIdx = 0;
+        for (int i = 0; i < n; i++) {
+            out[i] = resolveParam(i, dataIdx, args, context);
+            if (paramKinds[i] != PARAM_REQUEST && paramKinds[i] != PARAM_RESPONSE) {
+                dataIdx++;
+            }
+        }
+        return out;
+    }
+
+    /**
+     * Pre-classifies each parameter type once at registration time into a compact {@code byte} tag
+     * so hot-path argument binding avoids repeated reflection and string comparisons.
+     *
+     * @param types method parameter types
+     * @return parallel array of {@code PARAM_*} tags
+     */
+    private static byte[] classifyParams(Class<?>[] types) {
+        if (types == null || types.length == 0) {
+            return new byte[0];
+        }
+        byte[] kinds = new byte[types.length];
+        for (int i = 0; i < types.length; i++) {
+            Class<?> t = types[i];
+            if (t.isAssignableFrom(Request.class)) {
+                kinds[i] = PARAM_REQUEST;
+            } else if (t.isAssignableFrom(Response.class)) {
+                kinds[i] = PARAM_RESPONSE;
+            } else if (t == String.class) {
+                kinds[i] = PARAM_STRING;
+            } else if (t == int.class || t == Integer.class) {
+                kinds[i] = PARAM_INT;
+            } else if (t == long.class || t == Long.class) {
+                kinds[i] = PARAM_LONG;
+            } else if (t == boolean.class || t == Boolean.class) {
+                kinds[i] = PARAM_BOOLEAN;
+            } else if (t == double.class || t == Double.class) {
+                kinds[i] = PARAM_DOUBLE;
+            } else if (t == float.class || t == Float.class) {
+                kinds[i] = PARAM_FLOAT;
+            } else if (t == short.class || t == Short.class) {
+                kinds[i] = PARAM_SHORT;
+            } else if (t == byte.class || t == Byte.class) {
+                kinds[i] = PARAM_BYTE;
+            } else if (t == char.class || t == Character.class) {
+                kinds[i] = PARAM_CHAR;
+            } else {
+                kinds[i] = PARAM_OTHER;
+            }
+        }
+        return kinds;
+    }
+
+    /**
+     * Pre-adapts a virtual {@link MethodHandle} to a fixed exact {@link MethodType} taking
+     * {@link Application} plus 0-3 {@code Object} parameters (or a single {@code Object[]}
+     * spreader for 4+ parameters), enabling JIT-inlinable {@code invokeExact} calls.
+     *
+     * @param handle the raw virtual method handle
+     * @param types  the target method's parameter types
+     * @return an adapted invoker handle, or {@code null} if adaptation is not supported
+     */
+    private static MethodHandle adaptHandle(MethodHandle handle, Class<?>[] types) {
+        if (handle == null) {
+            return null;
+        }
+        int n = types != null ? types.length : 0;
+        try {
+            if (n == 0) {
+                return handle.asType(MethodType.methodType(Object.class, Application.class));
+            } else if (n == 1) {
+                return handle.asType(MethodType.methodType(Object.class, Application.class, Object.class));
+            } else if (n == 2) {
+                return handle.asType(MethodType.methodType(Object.class, Application.class, Object.class, Object.class));
+            } else if (n == 3) {
+                return handle.asType(MethodType.methodType(Object.class, Application.class, Object.class, Object.class, Object.class));
+            } else {
+                return handle.asSpreader(Object[].class, n)
+                        .asType(MethodType.methodType(Object.class, Application.class, Object[].class));
+            }
+        } catch (Throwable t) {
+            logger.fine("Cannot adapt " + handle + " for invokeExact, using invokeWithArguments: " + t);
+            return null;
+        }
+    }
+
+    /**
+     * Extracts the literal path (without leading slash) if {@code rule} has the exact shape
+     * {@code ^/?<literal>$} with no regex metacharacters, allowing {@link ActionRegistry} to
+     * match static routes without allocating a {@link java.util.regex.Matcher}.
+     *
+     * @param rule the compiled regex path rule
+     * @return the static literal path, or {@code null} if the rule uses regex syntax
+     */
+    private static String extractStaticPath(String rule) {
+        if (rule == null || !rule.startsWith("^/?") || !rule.endsWith("$")) {
+            return null;
+        }
+        String inner = rule.substring(3, rule.length() - 1);
+        for (int i = 0; i < inner.length(); i++) {
+            char c = inner.charAt(i);
+            switch (c) {
+                case '(': case ')': case '[': case ']': case '{': case '}':
+                case '\\': case '.': case '*': case '+': case '?': case '^': case '$': case '|':
+                    return null;
+                default:
+                    break;
+            }
+        }
+        return inner;
+    }
+
+    /**
+     * Extracts a literal prefix ending with {@code '/'} if {@code rule} has the exact shape
+     * {@code ^/?<literal>/(-?\d+)$} (such as {@code delay/{ms}} or {@code json/{count}}),
+     * enabling fast prefix + integer validation without regex matching.
+     *
+     * @param rule the compiled regex path rule
+     * @return the static prefix including trailing {@code '/'}, or {@code null} otherwise
+     */
+    private static String extractIntSuffixPrefix(String rule) {
+        final String suffix = "/(-?\\d+)$";
+        if (rule == null || !rule.startsWith("^/?") || !rule.endsWith(suffix)) {
+            return null;
+        }
+        String inner = rule.substring(3, rule.length() - suffix.length());
+        for (int i = 0; i < inner.length(); i++) {
+            char c = inner.charAt(i);
+            switch (c) {
+                case '(': case ')': case '[': case ']': case '{': case '}':
+                case '\\': case '.': case '*': case '+': case '?': case '^': case '$': case '|':
+                    return null;
+                default:
+                    break;
+            }
+        }
+        return inner + "/";
+    }
+
+    /**
+     * Returns whether this action matches a purely static literal path.
+     *
+     * @return {@code true} if static fast-path matching is available
+     */
+    boolean isStaticPath() {
+        return this.staticPath != null;
+    }
+
+    /**
+     * Matches {@code path} against {@link #staticPath}, tolerating a single optional leading
+     * {@code '/'} with zero allocations.
+     *
+     * @param path request path
+     * @return {@code true} if the path matches exactly
+     */
+    boolean matchesStaticPath(String path) {
+        if (this.staticPath == null || path == null) {
+            return false;
+        }
+        int sLen = this.staticPath.length();
+        int pLen = path.length();
+        if (pLen == sLen) {
+            return path.equals(this.staticPath);
+        }
+        if (pLen == sLen + 1 && path.charAt(0) == '/') {
+            return path.regionMatches(1, this.staticPath, 0, sLen);
+        }
+        return false;
+    }
+
+    /**
+     * Returns whether this action supports the single-integer-suffix fast path.
+     *
+     * @return {@code true} if {@link #matchIntSuffix(String)} can be used instead of regex
+     */
+    boolean hasIntSuffixFastPath() {
+        return this.intSuffixPrefix != null;
+    }
+
+    /**
+     * Matches {@code path} against {@link #intSuffixPrefix} followed by a signed base-10 integer
+     * segment, returning the integer substring on match or {@code null} otherwise.
+     *
+     * @param path request path
+     * @return the extracted integer string, or {@code null} if {@code path} does not match
+     */
+    String matchIntSuffix(String path) {
+        String prefix = this.intSuffixPrefix;
+        if (prefix == null || path == null) {
+            return null;
+        }
+        int offset = (!path.isEmpty() && path.charAt(0) == '/') ? 1 : 0;
+        int prefLen = prefix.length();
+        if (path.length() <= offset + prefLen || !path.regionMatches(offset, prefix, 0, prefLen)) {
+            return null;
+        }
+        int numStart = offset + prefLen;
+        int len = path.length();
+        int i = numStart;
+        if (path.charAt(i) == '-') {
+            i++;
+            if (i == len) return null;
+        }
+        for (; i < len; i++) {
+            char c = path.charAt(i);
+            if (c < '0' || c > '9') {
+                return null;
+            }
+        }
+        return path.substring(numStart);
     }
 
     private Class<?> getReturnType() {
@@ -311,7 +676,8 @@ public class Action implements org.tinystruct.application.Method<Object> {
             throw new ApplicationException("Undefined Application.");
         }
 
-        if (app.getContext() != null && app.getContext().getAttribute("--help") != null) {
+        Context ctx = app.getContext();
+        if (ctx != null && ctx.getAttribute("--help") != null) {
             return app.help();
         }
 

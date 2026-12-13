@@ -160,8 +160,15 @@ public final class ActionRegistry {
         patternGroups.computeIfAbsent(group, k -> new CopyOnWriteArrayList<>()).add(action);
     }
 
+    /** Shared empty argument array reused for parameterless route matches. */
+    private static final Object[] EMPTY_ARGS = new Object[0];
+
     /**
      * Retrieve the Action object for a given URL pattern.
+     * <p>
+     * Uses index-based iteration over the copy-on-write group list, checks static literal and
+     * integer-suffix fast paths before falling back to {@link Matcher}. The result is always a
+     * copy of the registered {@link Action}, so callers may change it without affecting the route.
      *
      * @param path The URL pattern
      * @param mode The mode of action
@@ -169,31 +176,61 @@ public final class ActionRegistry {
      */
     public Action get(final String path, Mode mode) {
         Action bestMatch = null;
-        Object[] args = new Object[]{};
+        Object[] bestArgs = EMPTY_ARGS;
         int bestPriority = Integer.MIN_VALUE; // assume lower numbers indicate higher priority
         String group = extractGroupFromPath(path);
-        List<Action> actions = patternGroups.getOrDefault(group, Collections.emptyList());
-        for (Action action : actions) {
-            Matcher matcher = action.getPattern().matcher(path);
-            if (matcher.matches()) {
-                args = new Object[matcher.groupCount()];
-                for (int i = 0; i < matcher.groupCount(); i++) {
-                    args[i] = matcher.group(i + 1);
+        List<Action> actions = patternGroups.get(group);
+        if (actions == null || actions.isEmpty()) {
+            return null;
+        }
+        int size = actions.size();
+        for (int idx = 0; idx < size; idx++) {
+            Action action = actions.get(idx);
+            Object[] matchedArgs = null;
+            if (action.isStaticPath()) {
+                if (action.matchesStaticPath(path)) {
+                    matchedArgs = EMPTY_ARGS;
                 }
-
-                if (mode != null && mode == action.getMode()) {
-                    bestMatch = action;
-                    break;
+            } else if (action.hasIntSuffixFastPath()) {
+                String intArg = action.matchIntSuffix(path);
+                if (intArg != null) {
+                    matchedArgs = new Object[]{intArg};
+                }
+            } else {
+                Matcher matcher = action.getPattern().matcher(path);
+                if (matcher.matches()) {
+                    int gc = matcher.groupCount();
+                    if (gc == 0) {
+                        matchedArgs = EMPTY_ARGS;
+                    } else {
+                        matchedArgs = new Object[gc];
+                        for (int i = 0; i < gc; i++) {
+                            matchedArgs[i] = matcher.group(i + 1);
+                        }
+                    }
+                }
+            }
+            if (matchedArgs != null) {
+                /*
+                 * An explicit non-DEFAULT mode match (e.g. HTTP_GET vs DEFAULT) takes precedence
+                 * immediately; for Mode.DEFAULT, continue scanning so higher-priority typed routes
+                 * (e.g. int over String) win regardless of method registration order.
+                 */
+                if (mode != null && mode != Mode.DEFAULT && mode == action.getMode()) {
+                    return new Action(action, matchedArgs);
                 }
 
                 if (action.getPriority() > bestPriority) {
                     bestMatch = action;
+                    bestArgs = matchedArgs;
                     bestPriority = action.getPriority();
                 }
             }
         }
 
-        return bestMatch != null ? new Action(bestMatch, args) : null;
+        // Always hand out a copy: Action has public setters, and a caller changing the returned
+        // object must never change the route that every other request shares.
+        return bestMatch != null ? new Action(bestMatch, bestArgs) : null;
     }
 
     /**
@@ -302,7 +339,11 @@ public final class ActionRegistry {
      */
     public Action getAction(String path, Mode mode) {
         Action action = this.get(path, mode);
-        if (action == null) {
+        /*
+         * Only retry with trailing-slash stripping when the path actually ends with '/',
+         * avoiding StringUtilities allocation on normal unmatched paths.
+         */
+        if (action == null && path != null && !path.isEmpty() && path.charAt(path.length() - 1) == '/') {
             action = this.get(new StringUtilities(path).removeTrailingSlash(), mode);
         }
 
@@ -576,16 +617,31 @@ public final class ActionRegistry {
     }
 
     /**
-     * Extracts the first segment from a path.
-     * Example: "/download/123/abc" -> "download"
+     * Extracts the first path segment as the route-group lookup key without regex or array
+     * allocations, stripping any leading or trailing slashes via index scanning.
+     * Example: {@code "/download/123/abc"} -&gt; {@code "download"}, {@code "baseline11"} -&gt; {@code "baseline11"}.
      */
     private String extractGroupFromPath(String path) {
         if (path == null || path.isEmpty()) {
             return "other";
         }
-        // Remove leading/trailing slashes and split
-        String[] parts = path.replaceAll("^/|/$", "").split("/");
-        return parts.length > 0 ? parts[0] : "other";
+        int len = path.length();
+        int start = 0;
+        while (start < len && path.charAt(start) == '/') {
+            start++;
+        }
+        if (start == len) {
+            return "other";
+        }
+        int end = len;
+        while (end > start && path.charAt(end - 1) == '/') {
+            end--;
+        }
+        int slash = path.indexOf('/', start);
+        if (slash >= 0 && slash < end) {
+            return path.substring(start, slash);
+        }
+        return (start == 0 && end == len) ? path : path.substring(start, end);
     }
 
     /**

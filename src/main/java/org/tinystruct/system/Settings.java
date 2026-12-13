@@ -30,6 +30,7 @@ import java.nio.file.StandardCopyOption;
 import java.util.Properties;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Logger;
 
 /**
@@ -41,6 +42,11 @@ import java.util.logging.Logger;
 public class Settings implements Configuration<String> {
     private static final long serialVersionUID = 8348657988449703373L;
     private static final String DEFAULT_FILE = "application.properties";
+    /**
+     * Global monotonic version counter incremented whenever any property is mutated in memory,
+     * allowing request-path consumers to cache derived configuration snapshots safely.
+     */
+    private static final AtomicLong GLOBAL_VERSION = new AtomicLong(1);
     private final Properties properties;
     private final String file;
 
@@ -57,6 +63,12 @@ public class Settings implements Configuration<String> {
         return properties;
     }
 
+    /**
+     * Resolves a property value with a single trim pass and optional {@code $_ENV} expansion.
+     *
+     * @param property the property key
+     * @return the trimmed property value, or {@code ""} if unset
+     */
     @Override
     public String get(String property) {
         String value = properties.getProperty(property);
@@ -65,12 +77,24 @@ public class Settings implements Configuration<String> {
         // Handle environment variables if needed
         if (value.startsWith("$_")) {
             String envName = value.substring(2).toUpperCase();
-            return System.getenv(envName) != null ? System.getenv(envName) : "";
+            String env = System.getenv(envName);
+            return env != null ? env : "";
         }
 
-        return value.trim();
+        return value;
     }
 
+
+    /**
+     * Returns a monotonically increasing version number that changes whenever a property of any
+     * {@link Settings} file changes in memory, whether through {@link #set}/{@link #remove} or
+     * directly on the {@link Properties} returned by {@link #getProperties()}. Callers can use this
+     * to cache derived configuration values without missing runtime updates. Removing entries
+     * through the {@code keySet()}/{@code entrySet()} views of those properties is not tracked.
+     */
+    public static long version() {
+        return GLOBAL_VERSION.get();
+    }
 
     /**
      * Sets a property in memory. The file is not written; call {@link #saveProperties()} for that.
@@ -93,9 +117,18 @@ public class Settings implements Configuration<String> {
         return properties.stringPropertyNames();
     }
 
+    /**
+     * Returns the resolved property value with a single {@link #get(String)} lookup,
+     * or {@code value} if the resolved string is empty.
+     *
+     * @param key   the property key
+     * @param value fallback default value
+     * @return the resolved property value or {@code value}
+     */
     @Override
     public String getOrDefault(String key, String value) {
-        return this.get(key).isEmpty() ? value : this.get(key);
+        String resolved = this.get(key);
+        return resolved.isEmpty() ? value : resolved;
     }
 
     @Override
@@ -158,6 +191,87 @@ public class Settings implements Configuration<String> {
         }
     }
 
+    /**
+     * {@link Properties} that increases {@link #GLOBAL_VERSION} on every mutation, so changes made
+     * through {@link #getProperties()} are seen by {@link #version()} as well.
+     */
+    private static final class VersionedProperties extends Properties {
+        private static final long serialVersionUID = 1L;
+
+        private static <T> T bump(T result) {
+            GLOBAL_VERSION.incrementAndGet();
+            return result;
+        }
+
+        @Override
+        public synchronized Object put(Object key, Object value) {
+            return bump(super.put(key, value));
+        }
+
+        @Override
+        public synchronized void putAll(java.util.Map<?, ?> t) {
+            super.putAll(t);
+            bump(null);
+        }
+
+        @Override
+        public synchronized Object putIfAbsent(Object key, Object value) {
+            return bump(super.putIfAbsent(key, value));
+        }
+
+        @Override
+        public synchronized Object remove(Object key) {
+            return bump(super.remove(key));
+        }
+
+        @Override
+        public synchronized boolean remove(Object key, Object value) {
+            return bump(super.remove(key, value));
+        }
+
+        @Override
+        public synchronized void clear() {
+            super.clear();
+            bump(null);
+        }
+
+        @Override
+        public synchronized Object replace(Object key, Object value) {
+            return bump(super.replace(key, value));
+        }
+
+        @Override
+        public synchronized boolean replace(Object key, Object oldValue, Object newValue) {
+            return bump(super.replace(key, oldValue, newValue));
+        }
+
+        @Override
+        public synchronized void replaceAll(java.util.function.BiFunction<? super Object, ? super Object, ?> function) {
+            super.replaceAll(function);
+            bump(null);
+        }
+
+        @Override
+        public synchronized Object compute(Object key, java.util.function.BiFunction<? super Object, ? super Object, ?> remappingFunction) {
+            return bump(super.compute(key, remappingFunction));
+        }
+
+        @Override
+        public synchronized Object computeIfAbsent(Object key, java.util.function.Function<? super Object, ?> mappingFunction) {
+            return bump(super.computeIfAbsent(key, mappingFunction));
+        }
+
+        @Override
+        public synchronized Object computeIfPresent(Object key, java.util.function.BiFunction<? super Object, ? super Object, ?> remappingFunction) {
+            return bump(super.computeIfPresent(key, remappingFunction));
+        }
+
+        @Override
+        public synchronized Object merge(Object key, Object value, java.util.function.BiFunction<? super Object, ? super Object, ?> remappingFunction) {
+            return bump(super.merge(key, value, remappingFunction));
+        }
+    }
+
     private static final class SingletonHolder {
         public static final SingletonHolder INSTANCE = new SingletonHolder();
         // One Properties per file name, loaded once. Different files never share entries.
@@ -168,7 +282,7 @@ public class Settings implements Configuration<String> {
         }
 
         private static Properties load(String fileName) {
-            Properties properties = new Properties();
+            Properties properties = new VersionedProperties();
             try (InputStream in = Settings.class.getClassLoader().getResourceAsStream(fileName)) {
                 if (in != null) {
                     try (InputStreamReader reader = new InputStreamReader(

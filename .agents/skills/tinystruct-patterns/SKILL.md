@@ -44,11 +44,11 @@ Every tinystruct project needs its launcher in `bin/`. **The framework generates
 **2. From the project root, run the framework once:**
 
 ```bash
-java -cp ~/.m2/repository/org/tinystruct/tinystruct/1.8.1/tinystruct-1.8.1.jar \
+java -cp ~/.m2/repository/org/tinystruct/tinystruct/1.8.2/tinystruct-1.8.2.jar \
      org.tinystruct.system.Dispatcher --version
 ```
 
-On Windows use `%USERPROFILE%\.m2\repository\org\tinystruct\tinystruct\1.8.1\tinystruct-1.8.1.jar` and the same class. This creates **only the script for the OS you ran it on**, and only if it is not already there:
+On Windows use `%USERPROFILE%\.m2\repository\org\tinystruct\tinystruct\1.8.2\tinystruct-1.8.2.jar` and the same class. This creates **only the script for the OS you ran it on**, and only if it is not already there:
 
 | Run on | Creates |
 |---|---|
@@ -239,7 +239,7 @@ The MCP APIs (e.g., `org.tinystruct.mcp.MCPTool`, `org.tinystruct.mcp.MCPServer`
 <dependency>
     <groupId>org.tinystruct</groupId>
     <artifactId>tinystruct</artifactId>
-    <version>1.8.1</version>
+    <version>1.8.2</version>
 </dependency>
 ```
 
@@ -395,6 +395,7 @@ The framework includes a programmatic wrapper around `java.util.logging` (JUL) t
 1. **`bin/dispatcher` first**: Develop and verify against `bin/dispatcher` before anything else — run the action from the CLI, confirm behavior, then layer on HTTP/mode concerns. It's the fastest inner-loop and the one tool guaranteed to match how the framework actually routes and binds arguments.
 2. **Granular Applications**: Break logic into smaller, focused applications rather than one monolithic class.
 3. **Setup in `init()`**: Leverage `init()` for setup (config, DB) rather than the constructor. Do NOT call `setAction()` — use `@Action` annotation.
+   - **Per-session instances**: by default each session (and language) gets its own clone of the application. A stateless API app (`setTemplateRequired(false)`) that keeps no per-request or per-user state in fields can call `setSharedInstance(true)` in `init()`; requests in the app's own locale then run on the one registered instance, which saves a clone and a cache lookup per request. All users and threads share its fields, so read request data from `getContext()` (thread-local) or the session.
 4. **Mode Awareness**: Use the `Mode` parameter in `@Action` to restrict sensitive operations to `CLI` only or specific HTTP methods.
 5. **Context over Params**: For optional CLI flags, use `getContext().getAttribute("--flag")` rather than adding parameters to the method signature.
 6. **Asynchronous Events**: For heavy tasks triggered by events, use `CompletableFuture.runAsync()` inside the event handler.

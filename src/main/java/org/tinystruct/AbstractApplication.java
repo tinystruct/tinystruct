@@ -38,6 +38,7 @@ import java.io.InputStreamReader;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 
 import static org.tinystruct.http.Constants.HTTP_HOST;
 
@@ -53,6 +54,16 @@ public abstract class AbstractApplication implements Application, Cloneable {
      * Application instances container.
      */
     private static final Container CONTAINER = Container.getInstance();
+
+    /**
+     * Cache of parsed {@link Locale} instances keyed by locale string (e.g. {@code "en_US"}).
+     */
+    private static final ConcurrentHashMap<String, Locale> LOCALE_CACHE = new ConcurrentHashMap<>();
+
+    /**
+     * Maximum number of entries in {@link #LOCALE_CACHE}; locales beyond it are built but not cached.
+     */
+    private static final int LOCALE_CACHE_LIMIT = 64;
 
     /**
      * Classpath resource containing build-generated application version numbers.
@@ -107,9 +118,20 @@ public abstract class AbstractApplication implements Application, Cloneable {
     private boolean templateRequired = true;
 
     /**
+     * Whether requests may run on this single instance instead of a per-session clone.
+     * Off by default; see {@link #setSharedInstance(boolean)}.
+     */
+    private boolean sharedInstance = false;
+
+    /**
      * Locale information
      */
     private Locale locale;
+
+    /**
+     * Cached string representation of {@link #locale} for fast equality checks.
+     */
+    private String localeName;
 
     /**
      * Abstract application constructor.
@@ -140,6 +162,38 @@ public abstract class AbstractApplication implements Application, Cloneable {
     }
 
     /**
+     * Lets requests run on this one instance instead of a clone cached per session and language.
+     * <p>
+     * It only takes effect when {@link #setTemplateRequired(boolean) templateRequired} is
+     * {@code false} and the request uses this application's own locale; other requests still get a
+     * clone. Skipping the clone saves an allocation and a shared-cache lookup per request, but every
+     * user and thread then shares this instance's fields. Enable it only when the application keeps
+     * no per-request or per-user state in fields: read request data from {@link #getContext()}, which
+     * is thread-local, and keep anything else in the session or a thread-safe structure.
+     *
+     * @param sharedInstance {@code true} to run requests on this instance
+     */
+    public void setSharedInstance(boolean sharedInstance) {
+        this.sharedInstance = sharedInstance;
+    }
+
+    /**
+     * Returns whether requests may run on this instance instead of a per-session clone.
+     *
+     * @return {@code true} if enabled with {@link #setSharedInstance(boolean)}
+     */
+    public boolean isSharedInstance() {
+        return sharedInstance;
+    }
+
+    /**
+     * Whether the current request can run on this instance without a per-session clone.
+     */
+    private boolean runsOnSharedInstance(String language) {
+        return this.sharedInstance && !this.templateRequired && isMatchingLocale(language);
+    }
+
+    /**
      * Set template name.
      *
      * @param templateName template name
@@ -157,6 +211,14 @@ public abstract class AbstractApplication implements Application, Cloneable {
     public void init(Context context) {
         this.setContext(context);
         String language = resolveLanguage(context);
+        /*
+         * Opt-in fast path (setSharedInstance(true)) for stateless applications using their own
+         * locale: the request context is already in threadLocalContext, so the per-session clone
+         * and its entry in the shared Container are skipped.
+         */
+        if (runsOnSharedInstance(language)) {
+            return;
+        }
         // Unique key for the instance based on context, language, and name
         String key = context.getId() + language + File.separatorChar + this.getName();
 
@@ -176,6 +238,17 @@ public abstract class AbstractApplication implements Application, Cloneable {
             // If the instance already exists in the container, update its locale
             existing.setContext(context).setLocale(language);
         }
+    }
+
+    /**
+     * Checks whether the resolved request language matches this application's configured locale
+     * (or is unspecified), allowing stateless requests to reuse the shared instance directly.
+     *
+     * @param language the resolved language code for the current request
+     * @return {@code true} if no locale-specific clone is needed
+     */
+    private boolean isMatchingLocale(String language) {
+        return language == null || language.isEmpty() || language.equals(this.localeName);
     }
 
     /**
@@ -205,6 +278,10 @@ public abstract class AbstractApplication implements Application, Cloneable {
     @Override
     public Application getInstance(Context context) {
         String language = resolveLanguage(context);
+        // Mirrors init(Context): a shared-instance request runs on this instance directly.
+        if (runsOnSharedInstance(language)) {
+            return this;
+        }
 
         // Retrieve the instance from the container based on context, language, and name
         return CONTAINER.get(context.getId() + language + File.separatorChar + this.getName());
@@ -529,16 +606,27 @@ public abstract class AbstractApplication implements Application, Cloneable {
      * @param locale the locale to set
      */
     public void setLocale(String locale) {
-        String[] local = locale.split("_");
-        Locale.Builder builder = new Locale.Builder().setLanguage(local[0]);
-        if (local.length > 1) {
-            builder.setRegion(local[1]);
+        /*
+         * Reuse cached Locale instances to avoid repeated regex split("_") and Locale.Builder
+         * allocations on every request.
+         */
+        Locale cached = LOCALE_CACHE.get(locale);
+        if (cached == null) {
+            String[] local = locale.split("_");
+            Locale.Builder builder = new Locale.Builder().setLanguage(local[0]);
+            if (local.length > 1) {
+                builder.setRegion(local[1]);
+            }
+            if (local.length > 2) {
+                builder.setVariant(local[2]);
+            }
+            cached = builder.build();
+            // setLocale(String) is public, so bound the cache against arbitrary input.
+            if (LOCALE_CACHE.size() < LOCALE_CACHE_LIMIT) {
+                LOCALE_CACHE.putIfAbsent(locale, cached);
+            }
         }
-        if (local.length > 2) {
-            builder.setVariant(local[2]);
-        }
-        Locale _locale = builder.build();
-        this.setLocale(_locale);
+        this.setLocale(cached);
     }
 
     /**
@@ -548,11 +636,16 @@ public abstract class AbstractApplication implements Application, Cloneable {
      */
     public void setLocale(Locale locale) {
         this.locale = locale;
+        this.localeName = locale != null ? locale.toString() : null;
 
-        this.setVariable(LANGUAGE_CODE, locale.getLanguage());
-        this.setVariable(LANGUAGE, locale.toString());
-        this.setVariable(LANGUAGE_TAG, locale.toLanguageTag());
-        this.setVariable(new ObjectVariable("locale", locale), true);
+        // Set for every application: one with templateRequired == false may still render a
+        // template now and then, and templateRequired can change after the locale was set.
+        if (locale != null) {
+            this.setVariable(LANGUAGE_CODE, locale.getLanguage());
+            this.setVariable(LANGUAGE, this.localeName);
+            this.setVariable(LANGUAGE_TAG, locale.toLanguageTag());
+            this.setVariable(new ObjectVariable("locale", locale), true);
+        }
     }
 
     /**

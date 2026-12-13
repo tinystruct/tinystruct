@@ -194,10 +194,14 @@ public class Builder extends HashMap<String, Object> implements Struct {
             }
 
             Object element = Array.get(array, i);
-            if (element instanceof String) {
+            // Characters (from char[] or Object[]) are JSON strings; unquoted they produce invalid JSON.
+            if (element instanceof String || element instanceof Character) {
                 buffer.append(QUOTE)
                         .append(StringUtilities.escape(element.toString()))
                         .append(QUOTE);
+            } else if (element != null && element.getClass().isArray()) {
+                // Nested arrays (int[][], Object[] holding arrays) would otherwise print as "[I@1b6d3586".
+                buffer.append(formatArray(element));
             } else {
                 buffer.append(element != null ? element.toString() : NULL_STRING);
             }

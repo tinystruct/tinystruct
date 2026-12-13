@@ -73,6 +73,58 @@ public class ActionRegistryTest {
         assertEquals("lookupUsers", action.getMethod());
     }
 
+    /**
+     * Verifies the static literal path and single-integer-suffix fast paths in ActionRegistry
+     * (including leading/trailing slash handling, negative integers, and non-numeric rejection).
+     */
+    @Test
+    public void testStaticAndIntSuffixFastPaths() throws Exception {
+        registry.set(app, "static-route", "staticRoute");
+        Action staticAction = registry.getAction("static-route");
+        assertNotNull(staticAction);
+        assertEquals("ok", staticAction.execute());
+        // Leading and trailing slashes still resolve
+        assertNotNull(registry.getAction("/static-route"));
+        assertNotNull(registry.getAction("static-route/"));
+
+        // Int suffix fast path: positive, negative, and non-numeric rejection
+        Action pos = registry.getAction("api/users/42");
+        assertNotNull(pos);
+        assertEquals("user 42", pos.execute());
+
+        Action neg = registry.getAction("api/users/-7");
+        assertNotNull(neg);
+        assertEquals("user -7", neg.execute());
+
+        assertNull(registry.getAction("api/users/notanumber"));
+    }
+
+    /**
+     * getAction hands out copies, so changing the returned Action never changes the shared route,
+     * and setPathRule keeps the compiled pattern and the fast paths in step with the new rule.
+     */
+    @Test
+    public void testReturnedActionIsACopyAndSetPathRuleRecomputes() {
+        registry.set(app, "static-route", "staticRoute");
+        Action first = registry.getAction("static-route");
+        Action second = registry.getAction("static-route");
+        assertNotNull(first);
+        assertNotSame(first, second);
+
+        first.setPathRule("^/?other-route$");
+        assertTrue(first.matchesStaticPath("other-route"));
+        assertFalse(first.matchesStaticPath("static-route"));
+        assertTrue(first.getPattern().matcher("/other-route").matches());
+
+        first.setPathRule("^/?other-route/(-?\\d+)$");
+        assertFalse(first.isStaticPath());
+        assertEquals("5", first.matchIntSuffix("other-route/5"));
+
+        // The registered route is unchanged.
+        assertNotNull(registry.getAction("static-route"));
+        assertTrue(registry.getAction("static-route").matchesStaticPath("static-route"));
+    }
+
     @Test
     public void testConcurrentRegistrationAndDispatch() throws Exception {
         // Registration while requests are being dispatched used to race on a plain ArrayList.
@@ -152,6 +204,11 @@ public class ActionRegistryTest {
         @org.tinystruct.system.annotation.Action("say")
         public void say(String name) {
             System.out.println("Hello, " + name);
+        }
+
+        @org.tinystruct.system.annotation.Action("static-route")
+        public String staticRoute() {
+            return "ok";
         }
 
         @Override

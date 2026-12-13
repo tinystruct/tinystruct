@@ -37,15 +37,33 @@ public @interface Action {
             this.name = name;
         }
 
-        // Custom method to get enum by 'name' field with default fallback
+        /**
+         * Resolves a {@link Mode} by its protocol/HTTP method name, using an exact-match
+         * {@code switch} fast path for standard uppercase HTTP verbs to avoid cloning
+         * {@link #values()} on every request, with a case-insensitive fallback.
+         *
+         * @param name the method or mode name (e.g. {@code "GET"}, {@code "POST"}, {@code "CLI"})
+         * @return the matching {@link Mode}, or {@link #DEFAULT} if null or unrecognized
+         */
         public static Mode fromName(String name) {
             // Handle null input by returning default
             if (name == null) {
                 return DEFAULT;
             }
+            switch (name) {
+                case "GET": return HTTP_GET;
+                case "POST": return HTTP_POST;
+                case "PUT": return HTTP_PUT;
+                case "DELETE": return HTTP_DELETE;
+                case "PATCH": return HTTP_PATCH;
+                case "HEAD": return HTTP_HEAD;
+                case "OPTIONS": return HTTP_OPTIONS;
+                case "CLI": return CLI;
+                default: break;
+            }
             // Iterate through all enum constants to find a match
-            for (Mode mode : Mode.values()) {
-                if (mode.name.equalsIgnoreCase(name)) { // Case-sensitive comparison
+            for (Mode mode : values()) {
+                if (mode.name.equalsIgnoreCase(name)) {
                     return mode;
                 }
             }

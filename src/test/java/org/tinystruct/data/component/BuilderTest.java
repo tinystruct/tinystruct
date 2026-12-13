@@ -159,6 +159,39 @@ public class BuilderTest {
     }
 
     @Test
+    void testToStringWithCharArrayProducesValidJson() throws ApplicationException {
+        Builder builder = new Builder();
+        builder.put("chars", new char[]{'a', '"', '\\'});
+
+        String result = builder.toString();
+        assertTrue(result.contains("\"chars\":[\"a\",\"\\\"\",\"\\\\\"]"));
+
+        Builder parsed = new Builder();
+        parsed.parse(result);
+        assertEquals(3, ((Builders) parsed.get("chars")).size());
+
+        assertEquals("[\"x\",\"y\"]", new Builder(new Character[]{'x', 'y'}).toString());
+    }
+
+    @Test
+    void testToStringWithNestedArraysProducesValidJson() throws ApplicationException {
+        Builder builder = new Builder();
+        builder.put("matrix", new int[][]{{1, 2}, {3}});
+        builder.put("mixed", new Object[]{"a", new String[]{"b", "c"}, null});
+
+        String result = builder.toString();
+        assertTrue(result.contains("\"matrix\":[[1,2],[3]]"));
+        assertTrue(result.contains("\"mixed\":[\"a\",[\"b\",\"c\"],null]"));
+
+        Builder parsed = new Builder();
+        parsed.parse(result);
+        assertEquals(2, ((Builders) parsed.get("matrix")).size());
+        assertEquals(3, ((Builders) parsed.get("mixed")).size());
+
+        assertEquals("[[1],[]]", new Builder(new Object[]{new int[]{1}, new int[0]}).toString());
+    }
+
+    @Test
     void testToStringWithBooleanAndNumbers() {
         Builder builder = new Builder();
         builder.put("booleanTrue", true);
