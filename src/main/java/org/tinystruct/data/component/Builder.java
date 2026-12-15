@@ -248,6 +248,43 @@ public class Builder extends HashMap<String, Object> implements Struct {
     }
 
     /**
+     * Parse a JSON object strictly, following RFC 8259, with the default nesting limit of 1000 levels.
+     *
+     * <p>{@link #parse(String)} is lenient: it accepts some text that is not JSON, for example
+     * {@code {"a":1,}}, {@code {"a":tru}} (read as the string {@code "tru"}) or content after the
+     * closing brace. This method rejects such input instead, which suits data from untrusted
+     * clients. Valid JSON gives the same result with both methods.</p>
+     *
+     * <p>The whole text is checked before this Builder is changed, so it is left as it was
+     * when the input is rejected.</p>
+     *
+     * @param json JSON text whose root is an object
+     * @throws ApplicationException if the text is not a single JSON object, or nests too deeply
+     * @see #parseStrict(String, int)
+     */
+    public void parseStrict(String json) throws ApplicationException {
+        parseStrict(json, ParseContext.DEFAULT_MAX_DEPTH);
+    }
+
+    /**
+     * Parse a JSON object strictly, as {@link #parseStrict(String)} does, nested at most
+     * {@code maxDepth} levels deep. A flat object is one level, and every nested object or
+     * array adds one. A low limit bounds the work a hostile document can cause.
+     *
+     * @param json     JSON text whose root is an object
+     * @param maxDepth maximum nesting depth, from 1 to 1000 (the parser recurses once per level)
+     * @throws ApplicationException     if the text is not a single JSON object, or nests deeper than {@code maxDepth}
+     * @throws IllegalArgumentException if {@code maxDepth} is less than 1 or more than 1000
+     */
+    public void parseStrict(String json, int maxDepth) throws ApplicationException {
+        if (maxDepth < 1 || maxDepth > ParseContext.DEFAULT_MAX_DEPTH) {
+            throw new IllegalArgumentException("maxDepth must be from 1 to " + ParseContext.DEFAULT_MAX_DEPTH + ": " + maxDepth);
+        }
+        StrictStruct.validate(json, LEFT_BRACE, maxDepth);
+        parse(json, new ParseContext(maxDepth));
+    }
+
+    /**
      * Depth-tracked variant of {@link #parse(String)}, sharing one
      * {@link ParseContext} across the whole mutually-recursive
      * Builder/Builders call tree for a single top-level document.
