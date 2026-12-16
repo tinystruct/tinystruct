@@ -20,12 +20,14 @@ import org.tinystruct.ApplicationException;
 
 import java.io.IOException;
 import java.io.OutputStream;
+import java.nio.ByteBuffer;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * tinystruct Response adapter for JDK HttpServer (no servlet APIs).
  */
 public class ServerResponse implements Response<HttpExchange, HttpExchange> {
+    private static final int DIRECT_BUFFER_CHUNK_SIZE = 8192;
     private final HttpExchange exchange;
     private final Headers headers = new Headers();
     private ResponseStatus status = ResponseStatus.OK;
@@ -89,6 +91,40 @@ public class ServerResponse implements Response<HttpExchange, HttpExchange> {
                     this.outputStream = this.exchange.getResponseBody();
                 }
                 this.outputStream.write(bytes);
+                this.outputStream.flush();
+            }
+        } catch (IOException e) {
+            throw new ApplicationException(e.getMessage() != null ? e.getMessage() : e.toString(), e);
+        }
+    }
+
+    @Override
+    public void writeAndFlush(ByteBuffer buffer) throws ApplicationException {
+        try {
+            if (!headersSent.get()) {
+                long len = (buffer != null) ? buffer.remaining() : 0;
+                this.exchange.sendResponseHeaders(this.status.code(), len);
+                this.headersSent.set(true);
+            }
+
+            if (buffer != null && buffer.hasRemaining()) {
+                if (this.outputStream == null) {
+                    this.outputStream = this.exchange.getResponseBody();
+                }
+                if (buffer.hasArray()) {
+                    int offset = buffer.arrayOffset() + buffer.position();
+                    int length = buffer.remaining();
+                    this.outputStream.write(buffer.array(), offset, length);
+                    buffer.position(buffer.limit());
+                } else {
+                    int remaining = buffer.remaining();
+                    byte[] chunk = new byte[Math.min(remaining, DIRECT_BUFFER_CHUNK_SIZE)];
+                    while (buffer.hasRemaining()) {
+                        int toRead = Math.min(buffer.remaining(), chunk.length);
+                        buffer.get(chunk, 0, toRead);
+                        this.outputStream.write(chunk, 0, toRead);
+                    }
+                }
                 this.outputStream.flush();
             }
         } catch (IOException e) {

@@ -141,14 +141,29 @@ public class Builder extends HashMap<String, Object> implements Struct {
      */
     @Override
     public String toString() {
+        // A single value needs no buffer: return its formatted text directly.
+        if (this.isSingleValue()) return formatSingleValue(this.value);
+        StringBuilder buffer = new StringBuilder(256);
+        append(buffer);
+        return buffer.toString();
+    }
+
+    /**
+     * Append this Builder as JSON to {@code buffer}. {@link #toString()} and a parent
+     * Builder or Builders call it, so a nested object is written straight into the
+     * parent's buffer instead of being built as a separate String and then copied.
+     *
+     * @param buffer the buffer to write to
+     */
+    void append(StringBuilder buffer) {
         // Handle single value case
         // The stored value is formatted as-is: a String stays quoted even if it looks like
         // a number, boolean or null, so that parse/toString round trips keep the type.
         if (this.isSingleValue()) {
-            return formatSingleValue(this.value);
+            buffer.append(formatSingleValue(this.value));
+            return;
         }
 
-        StringBuilder buffer = new StringBuilder(256);
         buffer.append(LEFT_BRACE);
 
         Set<Entry<String, Object>> entries = this.entrySet();
@@ -164,7 +179,6 @@ public class Builder extends HashMap<String, Object> implements Struct {
         }
 
         buffer.append(RIGHT_BRACE);
-        return buffer.toString();
     }
 
     /**
@@ -185,15 +199,30 @@ public class Builder extends HashMap<String, Object> implements Struct {
      */
     private String formatArray(Object array) {
         StringBuilder buffer = new StringBuilder();
+        append(buffer, array);
+        return buffer.toString();
+    }
+
+    /**
+     * Append an array of any type as a JSON array to {@code buffer}. Nested arrays are
+     * written into the same buffer.
+     *
+     * @param buffer the buffer to write to
+     * @param array  an array object, such as {@code Object[]}, {@code int[]} or {@code char[]}
+     */
+    private void append(StringBuilder buffer, Object array) {
         buffer.append(LEFT_BRACKETS);
 
-        int length = Array.getLength(array);
+        // Index an Object[] directly. java.lang.reflect.Array is only needed for primitive
+        // arrays, and it is slower because it checks the array type on every call.
+        Object[] objects = array instanceof Object[] a ? a : null;
+        int length = objects == null ? Array.getLength(array) : objects.length;
         for (int i = 0; i < length; i++) {
             if (i > 0) {
                 buffer.append(COMMA);
             }
 
-            Object element = Array.get(array, i);
+            Object element = objects == null ? Array.get(array, i) : objects[i];
             // Characters (from char[] or Object[]) are JSON strings; unquoted they produce invalid JSON.
             if (element instanceof String || element instanceof Character) {
                 buffer.append(QUOTE)
@@ -201,14 +230,13 @@ public class Builder extends HashMap<String, Object> implements Struct {
                         .append(QUOTE);
             } else if (element != null && element.getClass().isArray()) {
                 // Nested arrays (int[][], Object[] holding arrays) would otherwise print as "[I@1b6d3586".
-                buffer.append(formatArray(element));
+                append(buffer, element);
             } else {
                 buffer.append(element != null ? element.toString() : NULL_STRING);
             }
         }
 
         buffer.append(RIGHT_BRACKETS);
-        return buffer.toString();
     }
 
     /**
@@ -223,7 +251,20 @@ public class Builder extends HashMap<String, Object> implements Struct {
         if (value == null) {
             buffer.append(NULL_STRING);
         } else if (value.getClass().isArray()) {
-            buffer.append(formatArray(value));
+            append(buffer, value);
+        } else if (value.getClass() == Builder.class) {
+            // Exact class check: a subclass may override toString(), so it takes the
+            // buffer.append(value) branch below, which calls toString().
+            ((Builder) value).append(buffer);
+        } else if (value.getClass() == Builders.class) {
+            // Exact class check, for the same reason as above.
+            ((Builders) value).append(buffer);
+        } else if (value instanceof Integer i) {
+            // append(int) writes the digits directly, without the temporary String that
+            // append(Object) creates through toString(). The output is the same.
+            buffer.append(i.intValue());
+        } else if (value instanceof Long l) {
+            buffer.append(l.longValue());
         } else if (value instanceof Boolean || value instanceof Number ||
                 value instanceof Builder || value instanceof Builders) {
             buffer.append(value);

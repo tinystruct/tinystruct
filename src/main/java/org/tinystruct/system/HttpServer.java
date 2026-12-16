@@ -40,6 +40,7 @@ import org.tinystruct.http.security.TokenGuard;
 
 import java.io.*;
 import java.net.InetSocketAddress;
+import java.nio.ByteBuffer;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -987,25 +988,30 @@ public class HttpServer extends AbstractApplication implements Bootstrap {
             Object message = ApplicationManager.call(query, context, mode);
 
             if (!response.isClosed()) {
-                byte[] bytes;
                 // Keep a Content-Type the action set; otherwise default to HTML.
                 boolean typeSet = response.get().getResponseHeaders().containsKey(Header.CONTENT_TYPE.name());
                 String contentType = "text/html; charset=UTF-8";
                 try {
-                    if (message != null) {
-                        if (message instanceof byte[]) {
-                            bytes = (byte[]) message;
+                    if (message instanceof ByteBuffer) {
+                        response.setStatus(ResponseStatus.OK);
+                        response.writeAndFlush((ByteBuffer) message);
+                    } else {
+                        byte[] bytes;
+                        if (message != null) {
+                            if (message instanceof byte[]) {
+                                bytes = (byte[]) message;
+                            } else {
+                                if (!typeSet) response.setContentType(contentType);
+                                bytes = String.valueOf(message).getBytes(StandardCharsets.UTF_8);
+                            }
                         } else {
                             if (!typeSet) response.setContentType(contentType);
-                            bytes = String.valueOf(message).getBytes(StandardCharsets.UTF_8);
+                            bytes = "No response retrieved!".getBytes(StandardCharsets.UTF_8);
                         }
-                    } else {
-                        if (!typeSet) response.setContentType(contentType);
-                        bytes = "No response retrieved!".getBytes(StandardCharsets.UTF_8);
-                    }
 
-                    response.setStatus(ResponseStatus.OK);
-                    response.writeAndFlush(bytes);
+                        response.setStatus(ResponseStatus.OK);
+                        response.writeAndFlush(bytes);
+                    }
                 } catch (Exception e) {
                     throw new ApplicationException(e.getMessage(), e);
                 } finally {
@@ -1025,12 +1031,20 @@ public class HttpServer extends AbstractApplication implements Bootstrap {
             Object result = ApplicationManager.call(settings.getOrDefault("default.home.page", "say/Praise the Lord."), context, Action.Mode.HTTP_GET);
             if (!response.isClosed()) {
                 try {
-                    if (!response.get().getResponseHeaders().containsKey(Header.CONTENT_TYPE.name())) {
-                        response.setContentType("text/html; charset=UTF-8");
+                    if (result instanceof ByteBuffer) {
+                        response.setStatus(ResponseStatus.OK);
+                        response.writeAndFlush((ByteBuffer) result);
+                    } else if (result instanceof byte[]) {
+                        response.setStatus(ResponseStatus.OK);
+                        response.writeAndFlush((byte[]) result);
+                    } else {
+                        if (!response.get().getResponseHeaders().containsKey(Header.CONTENT_TYPE.name())) {
+                            response.setContentType("text/html; charset=UTF-8");
+                        }
+                        byte[] bytes = String.valueOf(result).getBytes(StandardCharsets.UTF_8);
+                        response.setStatus(ResponseStatus.OK);
+                        response.writeAndFlush(bytes);
                     }
-                    byte[] bytes = String.valueOf(result).getBytes(StandardCharsets.UTF_8);
-                    response.setStatus(ResponseStatus.OK);
-                    response.writeAndFlush(bytes);
                 } catch (Exception e) {
                     throw new ApplicationException(e.getMessage(), e);
                 } finally {

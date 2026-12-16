@@ -440,13 +440,18 @@ public class StringUtilities implements java.io.Serializable {
         }
 
         int len = raw.length();
-        if (len == 0) {
-            return "";
+        // Most JSON keys and ordinary strings need no escaping.
+        int first = 0;
+        while (first < len) {
+            char c = raw.charAt(first);
+            if (c < 0x20 || c == '"' || c == '\\') break;
+            first++;
         }
+        if (first == len) return raw;
 
-        StringBuilder buffer = new StringBuilder(len * 2);
-
-        for (int x = 0; x < len; x++) {
+        StringBuilder buffer = new StringBuilder(len + 16);
+        buffer.append(raw, 0, first);
+        for (int x = first; x < len; x++) {
             char c = raw.charAt(x);
 
             switch (c) {

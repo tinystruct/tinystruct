@@ -444,4 +444,49 @@ public class BuilderTest {
         assertEquals("C:\\temp\\", paths.get(0).getValue());
         assertEquals("E:\\logs\\", paths.get(1).getValue());
     }
+
+    @Test
+    void testToStringUsesOverriddenToStringOfNestedSubclasses() {
+        Builder custom = new Builder() {
+            @Override
+            public String toString() {
+                return "{\"custom\":true}";
+            }
+        };
+        Builders customList = new Builders() {
+            @Override
+            public String toString() {
+                return "[\"custom\"]";
+            }
+        };
+
+        assertEquals("{\"b\":{\"custom\":true}}", new Builder().put("b", custom).toString());
+        assertEquals("{\"l\":[\"custom\"]}", new Builder().put("l", customList).toString());
+    }
+
+    @Test
+    void testToStringWritesNestedBuilderAndBuilders() {
+        Builders list = new Builders();
+        list.add(new Builder().put("id", 1));
+        Builder inner = new Builder().put("list", list);
+
+        assertEquals("{\"outer\":{\"list\":[{\"id\":1}]}}", new Builder().put("outer", inner).toString());
+    }
+
+    @Test
+    void testToStringWritesArrays() {
+        assertEquals("{\"a\":[\"x\",1,null,\"c\"]}",
+                new Builder().put("a", new Object[]{"x", 1, null, 'c'}).toString());
+        assertEquals("{\"a\":[1,-2]}", new Builder().put("a", new int[]{1, -2}).toString());
+        assertEquals("{\"a\":[[1,2],[3]]}", new Builder().put("a", new int[][]{{1, 2}, {3}}).toString());
+        assertEquals("{\"a\":[[\"x\"],[]]}",
+                new Builder().put("a", new Object[]{new String[]{"x"}, new Object[0]}).toString());
+    }
+
+    @Test
+    void testToStringWritesIntegerAndLongValues() {
+        assertEquals("{\"n\":-2147483648}", new Builder().put("n", Integer.MIN_VALUE).toString());
+        assertEquals("{\"n\":9223372036854775807}", new Builder().put("n", Long.MAX_VALUE).toString());
+        assertEquals("{\"n\":0}", new Builder().put("n", 0L).toString());
+    }
 }

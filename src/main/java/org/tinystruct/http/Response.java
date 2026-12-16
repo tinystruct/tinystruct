@@ -2,6 +2,8 @@ package org.tinystruct.http;
 
 import org.tinystruct.ApplicationException;
 
+import java.nio.ByteBuffer;
+
 public interface Response<T, O> extends Protocol {
     /**
      * Returns the status of this {@link Response}.
@@ -31,6 +33,31 @@ public interface Response<T, O> extends Protocol {
     void sendRedirect(String url) throws ApplicationException;
 
     void writeAndFlush(byte[] bytes) throws ApplicationException;
+
+    /**
+     * Write and flush the remaining bytes from the given {@link ByteBuffer}.
+     * Implementations backed by NIO/Netty channels can override this to avoid
+     * intermediate {@code byte[]} copies (zero-copy).
+     *
+     * <p>The buffer's position is advanced to its limit upon completion.</p>
+     *
+     * @param buffer The {@link ByteBuffer} to write, or {@code null} to flush headers only.
+     * @throws ApplicationException If an error occurs while writing.
+     */
+    default void writeAndFlush(ByteBuffer buffer) throws ApplicationException {
+        if (buffer == null) {
+            writeAndFlush((byte[]) null);
+            return;
+        }
+        int remaining = buffer.remaining();
+        if (remaining == 0) {
+            writeAndFlush(new byte[0]);
+            return;
+        }
+        byte[] bytes = new byte[remaining];
+        buffer.get(bytes);
+        writeAndFlush(bytes);
+    }
 
     O get();
 

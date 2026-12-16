@@ -36,7 +36,7 @@ public class Builders extends ArrayList<Builder> implements Struct {
     }
 
     /**
-     * Optimized toString method using thread-local StringBuilder
+     * Serialize all elements into one buffer.
      */
     @Override
     public String toString() {
@@ -45,6 +45,18 @@ public class Builders extends ArrayList<Builder> implements Struct {
         }
 
         StringBuilder buffer = new StringBuilder(256);
+        append(buffer);
+        return buffer.toString();
+    }
+
+    /**
+     * Append this list as a JSON array to {@code buffer}. {@link #toString()} and a parent
+     * Builder call it, so the elements are written straight into one shared buffer instead
+     * of each being built as a separate String and then copied.
+     *
+     * @param buffer the buffer to write to
+     */
+    void append(StringBuilder buffer) {
         buffer.append(LEFT_BRACKETS);
 
         boolean first = true;
@@ -53,11 +65,15 @@ public class Builders extends ArrayList<Builder> implements Struct {
                 buffer.append(COMMA);
             }
             first = false;
-            buffer.append(builder.toString());
+            if (builder.getClass() == Builder.class) {
+                builder.append(buffer);
+            } else {
+                // A subclass goes through toString(), so an overridden toString() is still used.
+                buffer.append(builder.toString());
+            }
         }
 
         buffer.append(RIGHT_BRACKETS);
-        return buffer.toString();
     }
 
     /**

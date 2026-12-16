@@ -26,6 +26,19 @@ class BuildersTest {
     }
 
     @Test
+    void testToStringUsesOverriddenToStringOfSubclassElements() {
+        builders.add(new Builder().put("id", 1));
+        builders.add(new Builder() {
+            @Override
+            public String toString() {
+                return "\"custom\"";
+            }
+        });
+
+        assertEquals("[{\"id\":1},\"custom\"]", builders.toString());
+    }
+
+    @Test
     void testToStringWithElements() throws ApplicationException {
         builders.parse("[\"A\", \"B\", \"C\"]");
         assertEquals("[\"A\",\"B\",\"C\"]", builders.toString());
