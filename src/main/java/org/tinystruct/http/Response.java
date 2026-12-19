@@ -39,7 +39,10 @@ public interface Response<T, O> extends Protocol {
      * Implementations backed by NIO/Netty channels can override this to avoid
      * intermediate {@code byte[]} copies (zero-copy).
      *
-     * <p>The buffer's position is advanced to its limit upon completion.</p>
+     * <p><strong>Ownership contract:</strong> Callers must not mutate the buffer's backing
+     * bytes after calling this method, as asynchronous transports (such as Netty) may flush
+     * the underlying memory after this method returns. The buffer's {@code position} is
+     * advanced to its {@code limit} upon return.</p>
      *
      * @param buffer The {@link ByteBuffer} to write, or {@code null} to flush headers only.
      * @throws ApplicationException If an error occurs while writing.

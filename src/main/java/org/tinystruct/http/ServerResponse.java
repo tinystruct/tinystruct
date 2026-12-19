@@ -64,9 +64,10 @@ public class ServerResponse implements Response<HttpExchange, HttpExchange> {
         addHeader(Header.LOCATION.name(), url);
         setStatus(ResponseStatus.TEMPORARY_REDIRECT);
         try {
-            // -1 signals no response body for a redirect
-            this.exchange.sendResponseHeaders(this.status.code(), -1);
-            this.headersSent.set(true);
+            if (this.headersSent.compareAndSet(false, true)) {
+                // -1 signals no response body for a redirect
+                this.exchange.sendResponseHeaders(this.status.code(), -1);
+            }
         } catch (IOException e) {
             throw new ApplicationException(e);
         }
@@ -78,12 +79,11 @@ public class ServerResponse implements Response<HttpExchange, HttpExchange> {
         try {
             // Ensure headers are sent at least once.
             // If we have a concrete byte array and headers not yet sent, prefer fixed Content-Length.
-            if (!headersSent.get()) {
+            if (headersSent.compareAndSet(false, true)) {
                 // If content length is known and this is a one-shot response, let caller use sendHeaders(len).
                 // Fallback here: if bytes provided, use exact length; if not, use 0 to enable chunked per JDK HttpServer.
                 long len = (bytes != null) ? bytes.length : 0;
                 this.exchange.sendResponseHeaders(this.status.code(), len);
-                this.headersSent.set(true);
             }
 
             if (bytes != null && bytes.length > 0) {
@@ -101,10 +101,9 @@ public class ServerResponse implements Response<HttpExchange, HttpExchange> {
     @Override
     public void writeAndFlush(ByteBuffer buffer) throws ApplicationException {
         try {
-            if (!headersSent.get()) {
+            if (headersSent.compareAndSet(false, true)) {
                 long len = (buffer != null) ? buffer.remaining() : 0;
                 this.exchange.sendResponseHeaders(this.status.code(), len);
-                this.headersSent.set(true);
             }
 
             if (buffer != null && buffer.hasRemaining()) {
@@ -182,11 +181,10 @@ public class ServerResponse implements Response<HttpExchange, HttpExchange> {
      * Send response headers once with a known content length. Use -1 to keep chunked (0) behavior.
      */
     public void sendHeaders(long contentLength) throws ApplicationException {
-        if (headersSent.get()) return;
+        if (!headersSent.compareAndSet(false, true)) return;
         long len = contentLength >= 0 ? contentLength : 0;
         try {
             this.exchange.sendResponseHeaders(this.status.code(), len);
-            this.headersSent.set(true);
         } catch (IOException e) {
             throw new ApplicationException(e);
         }

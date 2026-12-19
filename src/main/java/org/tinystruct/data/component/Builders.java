@@ -18,6 +18,7 @@ package org.tinystruct.data.component;
 import org.tinystruct.ApplicationException;
 import org.tinystruct.system.util.StringUtilities;
 
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
 
 import static org.tinystruct.data.component.Builder.*;
@@ -35,26 +36,53 @@ public class Builders extends ArrayList<Builder> implements Struct {
     public Builders() {
     }
 
+    // =========================================================================
+    // Serialization (JSON String & Direct UTF-8 ByteBuffer)
+    // =========================================================================
+
     /**
-     * Serialize all elements into one buffer.
+     * Serialize all elements of this list into a JSON array {@link String}.
+     *
+     * <p>All elements are written directly into a single shared {@link StringBuilder}
+     * rather than built as separate intermediate strings.</p>
+     *
+     * @return JSON array string representation
      */
     @Override
     public String toString() {
         if (this.isEmpty()) {
             return "[]";
         }
-
-        StringBuilder buffer = new StringBuilder(256);
+        StringBuilder buffer = new StringBuilder(Builder.estimateBufferCapacity(this.size()));
         append(buffer);
         return buffer.toString();
     }
 
     /**
-     * Append this list as a JSON array to {@code buffer}. {@link #toString()} and a parent
-     * Builder call it, so the elements are written straight into one shared buffer instead
-     * of each being built as a separate String and then copied.
+     * Serialize this {@code Builders} array directly to UTF-8 JSON bytes in a {@link ByteBuffer},
+     * bypassing intermediate {@link StringBuilder} and {@link String} allocations.
      *
-     * @param buffer the buffer to write to
+     * <p>The output bytes are guaranteed to match {@code toString().getBytes(StandardCharsets.UTF_8)}.
+     * The returned buffer is array-backed, positioned at {@code 0}, with {@code limit} equal to
+     * the UTF-8 byte length — ready for zero-copy writes via {@code Response.writeAndFlush(ByteBuffer)}.</p>
+     *
+     * @return a {@link ByteBuffer} containing the UTF-8 encoded JSON array bytes
+     */
+    @Override
+    public ByteBuffer toByteBuffer() {
+        if (this.isEmpty()) {
+            return ByteBuffer.wrap(new byte[]{LEFT_BRACKETS, RIGHT_BRACKETS});
+        }
+        UTF8StructWriter writer = new UTF8StructWriter(Builder.estimateBufferCapacity(this.size()));
+        writeTo(writer);
+        return writer.toByteBuffer();
+    }
+
+    /**
+     * Append this list as a JSON array into {@code buffer}. Called by {@link #toString()}
+     * and parent {@link Builder} instances so nested arrays share one buffer.
+     *
+     * @param buffer target character buffer
      */
     void append(StringBuilder buffer) {
         buffer.append(LEFT_BRACKETS);
@@ -68,12 +96,39 @@ public class Builders extends ArrayList<Builder> implements Struct {
             if (builder.getClass() == Builder.class) {
                 builder.append(buffer);
             } else {
-                // A subclass goes through toString(), so an overridden toString() is still used.
+                // Exact class check: subclasses overriding toString() keep their custom formatting.
                 buffer.append(builder.toString());
             }
         }
 
         buffer.append(RIGHT_BRACKETS);
+    }
+
+    /**
+     * Write this list directly as UTF-8 JSON array bytes into {@code writer}.
+     * Mirrors {@link #append(StringBuilder)} to guarantee byte-for-byte parity with
+     * {@code toString().getBytes(StandardCharsets.UTF_8)}.
+     *
+     * @param writer target UTF-8 byte writer
+     */
+    void writeTo(UTF8StructWriter writer) {
+        writer.writeByte(LEFT_BRACKETS);
+
+        boolean first = true;
+        for (Builder builder : this) {
+            if (!first) {
+                writer.writeByte(COMMA);
+            }
+            first = false;
+            if (builder.getClass() == Builder.class) {
+                builder.writeTo(writer);
+            } else {
+                // Exact class check: subclasses overriding toString() keep their custom formatting.
+                writer.writeUtf8(builder.toString());
+            }
+        }
+
+        writer.writeByte(RIGHT_BRACKETS);
     }
 
     /**

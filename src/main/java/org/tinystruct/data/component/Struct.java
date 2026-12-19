@@ -17,6 +17,8 @@ package org.tinystruct.data.component;
 
 import org.tinystruct.ApplicationException;
 
+import java.nio.ByteBuffer;
+
 /**
  * Struct interface defines the contract for structured data parsing and manipulation.
  * This interface is used for JSON-like data structures that can be parsed from strings
@@ -62,8 +64,15 @@ public interface Struct {
     /**
      * Converts the structure to its string representation.
      * This is typically a JSON-formatted string.
-     * 
+     *
      * @return A string representation of the structure
      */
     String toString();
+
+    /**
+     * Converts the structure to UTF-8 JSON bytes in a {@link ByteBuffer}.
+     *
+     * @return A {@link ByteBuffer} positioned at 0 with limit equal to the UTF-8 byte length
+     */
+    ByteBuffer toByteBuffer();
 }

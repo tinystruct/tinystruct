@@ -993,12 +993,14 @@ public class HttpServer extends AbstractApplication implements Bootstrap {
                 String contentType = "text/html; charset=UTF-8";
                 try {
                     if (message instanceof ByteBuffer) {
+                        if (!typeSet) response.setContentType("application/octet-stream");
                         response.setStatus(ResponseStatus.OK);
                         response.writeAndFlush((ByteBuffer) message);
                     } else {
                         byte[] bytes;
                         if (message != null) {
                             if (message instanceof byte[]) {
+                                if (!typeSet) response.setContentType("application/octet-stream");
                                 bytes = (byte[]) message;
                             } else {
                                 if (!typeSet) response.setContentType(contentType);
@@ -1031,14 +1033,17 @@ public class HttpServer extends AbstractApplication implements Bootstrap {
             Object result = ApplicationManager.call(settings.getOrDefault("default.home.page", "say/Praise the Lord."), context, Action.Mode.HTTP_GET);
             if (!response.isClosed()) {
                 try {
+                    boolean typeSet = response.get().getResponseHeaders().containsKey(Header.CONTENT_TYPE.name());
                     if (result instanceof ByteBuffer) {
+                        if (!typeSet) response.setContentType("application/octet-stream");
                         response.setStatus(ResponseStatus.OK);
                         response.writeAndFlush((ByteBuffer) result);
                     } else if (result instanceof byte[]) {
+                        if (!typeSet) response.setContentType("application/octet-stream");
                         response.setStatus(ResponseStatus.OK);
                         response.writeAndFlush((byte[]) result);
                     } else {
-                        if (!response.get().getResponseHeaders().containsKey(Header.CONTENT_TYPE.name())) {
+                        if (!typeSet) {
                             response.setContentType("text/html; charset=UTF-8");
                         }
                         byte[] bytes = String.valueOf(result).getBytes(StandardCharsets.UTF_8);

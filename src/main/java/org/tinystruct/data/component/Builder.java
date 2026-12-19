@@ -23,8 +23,8 @@ import java.io.FileNotFoundException;
 import java.io.PrintWriter;
 import java.lang.reflect.Array;
 import java.math.BigDecimal;
+import java.nio.ByteBuffer;
 import java.util.HashMap;
-import java.util.Set;
 import java.util.logging.Logger;
 
 /**
@@ -35,6 +35,13 @@ public class Builder extends HashMap<String, Object> implements Struct {
 
     private static final long serialVersionUID = 3484789992424316230L;
     private static final Logger logger = Logger.getLogger(Builder.class.getName());
+
+    /** Default initial capacity for JSON serialization buffers. */
+    static final int DEFAULT_BUFFER_CAPACITY = 256;
+    /** Upper bound for size-based initial buffer estimates to avoid over-allocation. */
+    static final int MAX_INITIAL_BUFFER_CAPACITY = 65_536;
+    /** Estimated bytes/chars per entry or element when sizing a serialization buffer. */
+    static final int ESTIMATED_BYTES_PER_ENTRY = 32;
 
     private int closedPosition = 0;
     private Object value = null;
@@ -133,32 +140,77 @@ public class Builder extends HashMap<String, Object> implements Struct {
         return this.value;
     }
 
+    // =========================================================================
+    // Serialization (JSON String & Direct UTF-8 ByteBuffer)
+    // =========================================================================
+
     /**
-     * Convert the Builder object to its string representation.
-     * The output follows JSON format with proper escaping of special characters.
+     * Serialize this {@code Builder} to a JSON {@link String}.
      *
-     * @return String representation of the Builder in JSON format
+     * <p>Nested {@link Builder} and {@link Builders} instances are appended directly into a
+     * single shared {@link StringBuilder} rather than allocated as intermediate strings.</p>
+     *
+     * @return JSON string representation of this {@code Builder}
      */
     @Override
     public String toString() {
-        // A single value needs no buffer: return its formatted text directly.
-        if (this.isSingleValue()) return formatSingleValue(this.value);
-        StringBuilder buffer = new StringBuilder(256);
+        if (this.isSingleValue()) {
+            return formatSingleValue(this.value);
+        }
+        if (this.isEmpty()) {
+            return "{}";
+        }
+        StringBuilder buffer = new StringBuilder(estimateBufferCapacity(this.size()));
         append(buffer);
         return buffer.toString();
     }
 
     /**
-     * Append this Builder as JSON to {@code buffer}. {@link #toString()} and a parent
-     * Builder or Builders call it, so a nested object is written straight into the
-     * parent's buffer instead of being built as a separate String and then copied.
+     * Serialize this {@code Builder} directly to UTF-8 JSON bytes in a {@link ByteBuffer},
+     * bypassing intermediate {@link StringBuilder} and {@link String} allocations.
      *
-     * @param buffer the buffer to write to
+     * <p>The output bytes are guaranteed to match {@code toString().getBytes(StandardCharsets.UTF_8)}.
+     * The returned buffer is array-backed, positioned at {@code 0}, with {@code limit} equal to
+     * the UTF-8 byte length — ready for zero-copy writes via {@code Response.writeAndFlush(ByteBuffer)}.</p>
+     *
+     * @return a {@link ByteBuffer} containing the UTF-8 encoded JSON bytes
+     */
+    @Override
+    public ByteBuffer toByteBuffer() {
+        if (!this.isSingleValue() && this.isEmpty()) {
+            return ByteBuffer.wrap(new byte[]{LEFT_BRACE, RIGHT_BRACE});
+        }
+        UTF8StructWriter writer = new UTF8StructWriter(estimateBufferCapacity(this.size()));
+        writeTo(writer);
+        return writer.toByteBuffer();
+    }
+
+    /**
+     * Estimate a sensible initial buffer capacity based on entry/element count to reduce
+     * intermediate buffer reallocations without over-allocating on very large structures.
+     */
+    static int estimateBufferCapacity(int elementCount) {
+        if (elementCount <= 0) {
+            return DEFAULT_BUFFER_CAPACITY;
+        }
+        long estimated = (long) elementCount * ESTIMATED_BYTES_PER_ENTRY;
+        if (estimated <= DEFAULT_BUFFER_CAPACITY) {
+            return DEFAULT_BUFFER_CAPACITY;
+        }
+        return (int) Math.min(estimated, MAX_INITIAL_BUFFER_CAPACITY);
+    }
+
+    // --- StringBuilder serialization path ------------------------------------
+
+    /**
+     * Append this {@code Builder} as JSON into {@code buffer}. Called by {@link #toString()}
+     * and parent {@link Builder}/{@link Builders} instances so nested structures share one buffer.
+     *
+     * @param buffer target character buffer
      */
     void append(StringBuilder buffer) {
-        // Handle single value case
-        // The stored value is formatted as-is: a String stays quoted even if it looks like
-        // a number, boolean or null, so that parse/toString round trips keep the type.
+        // Single-value mode: preserve type semantics on parse/toString round trips
+        // (a String stays quoted even if its text looks like a number, boolean, or null).
         if (this.isSingleValue()) {
             buffer.append(formatSingleValue(this.value));
             return;
@@ -166,15 +218,12 @@ public class Builder extends HashMap<String, Object> implements Struct {
 
         buffer.append(LEFT_BRACE);
 
-        Set<Entry<String, Object>> entries = this.entrySet();
         boolean first = true;
-
-        for (Entry<String, Object> entry : entries) {
+        for (Entry<String, Object> entry : this.entrySet()) {
             if (!first) {
                 buffer.append(COMMA);
             }
             first = false;
-
             appendKeyValue(buffer, entry.getKey(), entry.getValue());
         }
 
@@ -182,7 +231,7 @@ public class Builder extends HashMap<String, Object> implements Struct {
     }
 
     /**
-     * Optimized single value formatting
+     * Format a single scalar or array value for {@link #toString()}.
      */
     private String formatSingleValue(Object val) {
         if (val instanceof String) {
@@ -195,26 +244,24 @@ public class Builder extends HashMap<String, Object> implements Struct {
     }
 
     /**
-     * Optimized array formatting
+     * Format an array value into a standalone JSON array string.
      */
     private String formatArray(Object array) {
-        StringBuilder buffer = new StringBuilder();
+        StringBuilder buffer = new StringBuilder(DEFAULT_BUFFER_CAPACITY);
         append(buffer, array);
         return buffer.toString();
     }
 
     /**
-     * Append an array of any type as a JSON array to {@code buffer}. Nested arrays are
-     * written into the same buffer.
+     * Append an array of any component type (primitive, object, or nested) as a JSON array.
      *
-     * @param buffer the buffer to write to
-     * @param array  an array object, such as {@code Object[]}, {@code int[]} or {@code char[]}
+     * @param buffer target character buffer
+     * @param array  array instance (e.g. {@code Object[]}, {@code int[]}, {@code char[]})
      */
     private void append(StringBuilder buffer, Object array) {
         buffer.append(LEFT_BRACKETS);
 
-        // Index an Object[] directly. java.lang.reflect.Array is only needed for primitive
-        // arrays, and it is slower because it checks the array type on every call.
+        // Index Object[] directly; fall back to java.lang.reflect.Array only for primitive arrays.
         Object[] objects = array instanceof Object[] a ? a : null;
         int length = objects == null ? Array.getLength(array) : objects.length;
         for (int i = 0; i < length; i++) {
@@ -223,16 +270,28 @@ public class Builder extends HashMap<String, Object> implements Struct {
             }
 
             Object element = objects == null ? Array.get(array, i) : objects[i];
-            // Characters (from char[] or Object[]) are JSON strings; unquoted they produce invalid JSON.
-            if (element instanceof String || element instanceof Character) {
+            if (element == null) {
+                buffer.append(NULL_STRING);
+            } else if (element instanceof String || element instanceof Character) {
+                // Characters (from char[] or Object[]) must be quoted as JSON strings.
                 buffer.append(QUOTE)
                         .append(StringUtilities.escape(element.toString()))
                         .append(QUOTE);
-            } else if (element != null && element.getClass().isArray()) {
-                // Nested arrays (int[][], Object[] holding arrays) would otherwise print as "[I@1b6d3586".
+            } else if (element.getClass().isArray()) {
+                // Recurse into nested arrays instead of printing JVM identity strings like "[I@...".
                 append(buffer, element);
+            } else if (element.getClass() == Builder.class) {
+                ((Builder) element).append(buffer);
+            } else if (element.getClass() == Builders.class) {
+                ((Builders) element).append(buffer);
+            } else if (element instanceof Integer iv) {
+                buffer.append(iv.intValue());
+            } else if (element instanceof Long lv) {
+                buffer.append(lv.longValue());
+            } else if (element instanceof Boolean bv) {
+                buffer.append(bv.booleanValue());
             } else {
-                buffer.append(element != null ? element.toString() : NULL_STRING);
+                buffer.append(element);
             }
         }
 
@@ -240,7 +299,7 @@ public class Builder extends HashMap<String, Object> implements Struct {
     }
 
     /**
-     * Optimized key-value pair appending
+     * Append a single {@code "key":value} entry to {@code buffer}.
      */
     private void appendKeyValue(StringBuilder buffer, String key, Object value) {
         // Keys are unescaped by the parser, so they must be escaped on output.
@@ -253,25 +312,148 @@ public class Builder extends HashMap<String, Object> implements Struct {
         } else if (value.getClass().isArray()) {
             append(buffer, value);
         } else if (value.getClass() == Builder.class) {
-            // Exact class check: a subclass may override toString(), so it takes the
-            // buffer.append(value) branch below, which calls toString().
+            // Exact class check: subclasses overriding toString() fall through to buffer.append(value).
             ((Builder) value).append(buffer);
         } else if (value.getClass() == Builders.class) {
-            // Exact class check, for the same reason as above.
             ((Builders) value).append(buffer);
         } else if (value instanceof Integer i) {
-            // append(int) writes the digits directly, without the temporary String that
-            // append(Object) creates through toString(). The output is the same.
+            // Write primitive digits directly without allocating a temporary String.
             buffer.append(i.intValue());
         } else if (value instanceof Long l) {
             buffer.append(l.longValue());
-        } else if (value instanceof Boolean || value instanceof Number ||
-                value instanceof Builder || value instanceof Builders) {
+        } else if (value instanceof Boolean b) {
+            buffer.append(b.booleanValue());
+        } else if (value instanceof Number || value instanceof Builder || value instanceof Builders) {
             buffer.append(value);
         } else {
             buffer.append(QUOTE)
                     .append(StringUtilities.escape(value.toString()))
                     .append(QUOTE);
+        }
+    }
+
+    // --- Direct UTF-8 ByteBuffer serialization path --------------------------
+
+    /**
+     * Write this {@code Builder} directly as UTF-8 JSON bytes into {@code writer}.
+     * Mirrors {@link #append(StringBuilder)} branch-for-branch to guarantee byte-for-byte
+     * parity with {@code toString().getBytes(StandardCharsets.UTF_8)}.
+     *
+     * @param writer target UTF-8 byte writer
+     */
+    void writeTo(UTF8StructWriter writer) {
+        if (this.isSingleValue()) {
+            writeSingleValue(writer, this.value);
+            return;
+        }
+
+        writer.writeByte(LEFT_BRACE);
+
+        boolean first = true;
+        for (Entry<String, Object> entry : this.entrySet()) {
+            if (!first) {
+                writer.writeByte(COMMA);
+            }
+            first = false;
+            writeKeyValue(writer, entry.getKey(), entry.getValue());
+        }
+
+        writer.writeByte(RIGHT_BRACE);
+    }
+
+    /**
+     * Write a single scalar or array value directly as UTF-8 JSON bytes.
+     */
+    private void writeSingleValue(UTF8StructWriter writer, Object val) {
+        if (val == null) {
+            writer.writeNull();
+        } else if (val instanceof String s) {
+            writer.writeQuotedEscaped(s);
+        } else if (val.getClass().isArray()) {
+            writeArray(writer, val);
+        } else if (val instanceof Integer i) {
+            writer.writeInt(i);
+        } else if (val instanceof Long l) {
+            writer.writeLong(l);
+        } else if (val instanceof Boolean b) {
+            writer.writeBoolean(b);
+        } else {
+            writer.writeUtf8(val.toString());
+        }
+    }
+
+    /**
+     * Write an array of any component type directly as UTF-8 JSON bytes.
+     */
+    private void writeArray(UTF8StructWriter writer, Object array) {
+        writer.writeByte(LEFT_BRACKETS);
+
+        Object[] objects = array instanceof Object[] a ? a : null;
+        int length = objects == null ? Array.getLength(array) : objects.length;
+        for (int i = 0; i < length; i++) {
+            if (i > 0) {
+                writer.writeByte(COMMA);
+            }
+
+            Object element = objects == null ? Array.get(array, i) : objects[i];
+            if (element == null) {
+                writer.writeNull();
+            } else if (element instanceof String s) {
+                writer.writeQuotedEscaped(s);
+            } else if (element instanceof Character c) {
+                writer.writeQuotedEscapedChar(c);
+            } else if (element.getClass().isArray()) {
+                writeArray(writer, element);
+            } else if (element.getClass() == Builder.class) {
+                ((Builder) element).writeTo(writer);
+            } else if (element.getClass() == Builders.class) {
+                ((Builders) element).writeTo(writer);
+            } else if (element instanceof Integer iv) {
+                writer.writeInt(iv);
+            } else if (element instanceof Long lv) {
+                writer.writeLong(lv);
+            } else if (element instanceof Boolean bv) {
+                writer.writeBoolean(bv);
+            } else {
+                writer.writeUtf8(element.toString());
+            }
+        }
+
+        writer.writeByte(RIGHT_BRACKETS);
+    }
+
+    /**
+     * Write a single {@code "key":value} entry directly as UTF-8 JSON bytes.
+     */
+    private void writeKeyValue(UTF8StructWriter writer, String key, Object value) {
+        if (key != null) {
+            writer.writeQuotedEscaped(key);
+        } else {
+            writer.writeByte(QUOTE);
+            writer.writeNull();
+            writer.writeByte(QUOTE);
+        }
+        writer.writeByte(COLON);
+
+        if (value == null) {
+            writer.writeNull();
+        } else if (value.getClass().isArray()) {
+            writeArray(writer, value);
+        } else if (value.getClass() == Builder.class) {
+            // Exact class check: subclasses overriding toString() fall through to writeUtf8(value.toString()).
+            ((Builder) value).writeTo(writer);
+        } else if (value.getClass() == Builders.class) {
+            ((Builders) value).writeTo(writer);
+        } else if (value instanceof Integer i) {
+            writer.writeInt(i);
+        } else if (value instanceof Long l) {
+            writer.writeLong(l);
+        } else if (value instanceof Boolean b) {
+            writer.writeBoolean(b);
+        } else if (value instanceof Number || value instanceof Builder || value instanceof Builders) {
+            writer.writeUtf8(value.toString());
+        } else {
+            writer.writeQuotedEscaped(value.toString());
         }
     }
 
