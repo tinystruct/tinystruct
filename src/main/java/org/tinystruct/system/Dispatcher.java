@@ -32,13 +32,16 @@ import org.tinystruct.transfer.http.ReadableByteChannelWrapper;
 import java.awt.*;
 import java.io.*;
 import java.lang.reflect.InvocationTargetException;
+import java.net.InetAddress;
 import java.net.MalformedURLException;
+import java.net.ServerSocket;
 import java.net.URI;
 import java.net.URISyntaxException;
 import java.net.URL;
 import java.nio.channels.Channels;
 import java.nio.channels.ReadableByteChannel;
 import java.nio.charset.Charset;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -46,7 +49,9 @@ import java.rmi.NotBoundException;
 import java.rmi.RemoteException;
 import java.rmi.registry.LocateRegistry;
 import java.rmi.registry.Registry;
+import java.rmi.server.RMIServerSocketFactory;
 import java.rmi.server.UnicastRemoteObject;
+import java.security.MessageDigest;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
@@ -57,12 +62,15 @@ import java.util.jar.JarEntry;
 import java.util.jar.JarFile;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 
 @Action(value = "", description = "A command line tool for tinystruct framework",
         options = {
                 @Argument(key = "import", description = "Import application"),
                 @Argument(key = "allow-remote-access", description = "Allow to be accessed remotely"),
+                @Argument(key = "remote-token", description = "Shared authentication token for remote access"),
+                @Argument(key = "remote-bind", description = "Bind address for remote access (default: 127.0.0.1)"),
                 @Argument(key = "host", description = "Host name / IP"),
                 @Argument(key = "logo", description = "Print logo"),
                 @Argument(key = "mode", description = "Specify the mode of execution such as CLI, GET, POST, PUT, etc."),
@@ -70,6 +78,7 @@ import java.util.stream.Stream;
                 @Argument(key = "version", description = "Print version"),
                 @Argument(key = "help", description = "Print help information")
         }, mode = Action.Mode.CLI)
+@SuppressWarnings("deprecation")
 public class Dispatcher extends AbstractApplication implements RemoteDispatcher {
     public static final String OK = "OK!";
     private static final Logger logger = Logger.getLogger(Dispatcher.class.getName());
@@ -247,9 +256,10 @@ public class Dispatcher extends AbstractApplication implements RemoteDispatcher 
         }
 
         private void startRemoteAccessThread() {
+            final Context startupContext = this.context;
             Thread remoteThread = new Thread(() -> {
                 try {
-                    dispatcher.bind(dispatcher);
+                    dispatcher.bind(dispatcher, startupContext);
                 } catch (Exception e) {
                     logger.log(Level.SEVERE, "Failed to start remote access: " + e.getMessage(), e);
                 }
@@ -280,13 +290,29 @@ public class Dispatcher extends AbstractApplication implements RemoteDispatcher 
             if (importValue != null && !Boolean.parseBoolean(importValue.toString())) {
                 List<String> applications = getApplicationList(importValue);
                 if (remote) {
-                    remoteDispatcher.install(config, applications);
+                    remoteDispatcher.install(buildRemoteInstallConfig(), applications);
                 } else {
                     dispatcher.install(config, applications);
                 }
             } else {
                 dispatcher.install(config, null);
             }
+        }
+
+        private Configuration<String> buildRemoteInstallConfig() {
+            String token = null;
+            Object cliToken = context.getAttribute("--remote-token");
+            if (cliToken != null && !"true".equalsIgnoreCase(cliToken.toString().trim())) {
+                token = cliToken.toString().trim();
+            }
+            if (token == null || token.isEmpty()) {
+                token = config.get("dispatcher.remote.token");
+            }
+            if (token == null || token.isEmpty()) {
+                String envToken = System.getenv("TINYSTRUCT_REMOTE_TOKEN");
+                token = envToken != null ? envToken.trim() : "";
+            }
+            return new RemoteInstallCredentials(token);
         }
 
         @SuppressWarnings("unchecked")
@@ -557,7 +583,7 @@ public class Dispatcher extends AbstractApplication implements RemoteDispatcher 
         try {
             URLResourceLoader loader = new URLResourceLoader(URI.create("https://repo1.maven.org/maven2/org/tinystruct/tinystruct/maven-metadata.xml").toURL());
             StringBuilder content = loader.getContent();
-            String latestVersion = content.substring(content.indexOf("<latest>") + 8, content.indexOf("</latest>"));
+            String latestVersion = extractAndValidateVersion(content.toString());
 
             if (getContext().getAttribute("--force") == null && latestVersion.equalsIgnoreCase(ApplicationManager.VERSION))
                 return "\r" + this.color("You are already using the latest available Dispatcher version " + ApplicationManager.VERSION + ".", FORE_COLOR.green);
@@ -565,7 +591,7 @@ public class Dispatcher extends AbstractApplication implements RemoteDispatcher 
             eventDispatcher.dispatch(new UpgradeEvent(latestVersion));
 
             ApplicationManager.generateDispatcherCommand(latestVersion, true);
-        } catch (ApplicationException | MalformedURLException e) {
+        } catch (ApplicationException | MalformedURLException | IllegalArgumentException e) {
             return e.getMessage();
         }
         return "\rCompleted! \nRun 'bin/dispatcher --help' for more information.";
@@ -871,31 +897,34 @@ public class Dispatcher extends AbstractApplication implements RemoteDispatcher 
         this.setTemplateRequired(false);
 
         eventDispatcher.registerHandler(UpgradeEvent.class, evt -> {
-            System.out.print("\rGot a new version " + evt.getLatestVersion() + "...");
+            String latestVersion = validateVersionString(evt.getLatestVersion());
+            System.out.print("\rGot a new version " + latestVersion + "...");
             System.out.print("\rDownloading...");
             try {
-                this.download(URI.create("https://repo1.maven.org/maven2/org/tinystruct/tinystruct/" + evt.getLatestVersion()
-                        + "/tinystruct-" + evt.getLatestVersion() + "-jar-with-dependencies.jar").toURL(), "lib/tinystruct-" + evt.getLatestVersion() + "-jar-with-dependencies.jar");
+                this.download(URI.create("https://repo1.maven.org/maven2/org/tinystruct/tinystruct/" + latestVersion
+                        + "/tinystruct-" + latestVersion + "-jar-with-dependencies.jar").toURL(), "lib/tinystruct-" + latestVersion + "-jar-with-dependencies.jar");
 
-                System.out.println("\nDownloaded (" + this.color(evt.getLatestVersion(), FORE_COLOR.green) + ").");
+                System.out.println("\nDownloaded (" + this.color(latestVersion, FORE_COLOR.green) + ").");
                 System.out.print("\rUpdating..");
                 boolean git = new File(".git").exists();
                 if (git) {
-                    getContext().setAttribute("--shell-command", "git pull");
-                    this.exec();
+                    runDirectProcess(List.of("git", "pull"), true);
                     System.out.println("Reminder: DO NOT forget to compile it.");
                 } else {
                     boolean pom = new File("pom.xml").exists();
-                    boolean maven = Platform.isWindows() ? new File("mvnw.cmd").exists() : new File("mvnw").exists();
+                    String mvnwCmd = Platform.isWindows() ? "mvnw.cmd" : "./mvnw";
+                    boolean maven = new File(Platform.isWindows() ? "mvnw.cmd" : "mvnw").exists();
                     if (pom && maven) {
-                        getContext().setAttribute("--shell-command", "./mvnw versions:use-dep-version -Dincludes=org.tinystruct:tinystruct -DdepVersion=" + evt.getLatestVersion() + " -DforceVersion=true");
-                        getContext().setAttribute("--output", false);
-                        this.exec();
+                        runDirectProcess(List.of(
+                                mvnwCmd,
+                                "versions:use-dep-version",
+                                "-Dincludes=org.tinystruct:tinystruct",
+                                "-DdepVersion=" + latestVersion,
+                                "-DforceVersion=true"
+                        ), false);
 
-                        // Auto compile the update project
-                        getContext().setAttribute("--shell-command", "./mvnw compile");
-                        getContext().setAttribute("--output", true);
-                        this.exec();
+                        // Auto compile the updated project without shell interpolation
+                        runDirectProcess(List.of(mvnwCmd, "compile"), true);
                     }
                 }
             } catch (ApplicationException | MalformedURLException e) {
@@ -904,16 +933,307 @@ public class Dispatcher extends AbstractApplication implements RemoteDispatcher 
         });
     }
 
-    private void bind(Dispatcher dispatcher) {
+    private static final Pattern SAFE_VERSION_PATTERN =
+            Pattern.compile("^[0-9]+(\\.[0-9]+){1,3}(-[0-9A-Za-z.-]+)?$");
+
+    /**
+     * Commands a remote caller may run without configuration. Everything else is refused unless
+     * listed in {@code dispatcher.remote.allowed.commands}: a denylist cannot keep up with CLI
+     * actions such as {@code sql-query}, {@code generate} or those of imported applications.
+     */
+    private static final Set<String> DEFAULT_ALLOWED_REMOTE_COMMANDS = Set.of("say");
+
+    /**
+     * Context attributes a remote call without a command may carry. Dispatcher.execute(null, ...)
+     * acts on attributes such as {@code --settings}, which prints the whole configuration.
+     */
+    private static final Set<String> REMOTE_NO_COMMAND_ATTRIBUTES = Set.of("--version", "--help");
+
+    static final ObjectInputFilter RMI_INPUT_FILTER = ObjectInputFilter.Config.createFilter(
+            "maxdepth=16;maxrefs=1000;maxarray=1000;maxbytes=262144;"
+                    + "org.tinystruct.ApplicationContext;"
+                    + "org.tinystruct.application.Context;"
+                    + "org.tinystruct.system.Dispatcher$RemoteInstallCredentials;"
+                    + "org.tinystruct.system.Settings;"
+                    + "org.tinystruct.system.Settings$VersionedProperties;"
+                    + "org.tinystruct.system.Configuration;"
+                    + "org.tinystruct.system.annotation.Action$Mode;"
+                    + "java.util.*;"
+                    + "java.util.concurrent.ConcurrentHashMap;"
+                    + "java.util.concurrent.ConcurrentHashMap$Segment;"
+                    + "java.util.concurrent.locks.ReentrantLock;"
+                    + "java.util.concurrent.locks.ReentrantLock$Sync;"
+                    + "java.util.concurrent.locks.ReentrantLock$NonfairSync;"
+                    + "java.util.concurrent.locks.ReentrantLock$FairSync;"
+                    + "java.util.concurrent.locks.AbstractQueuedSynchronizer;"
+                    + "java.util.concurrent.locks.AbstractOwnableSynchronizer;"
+                    + "java.lang.*;"
+                    + "!*"
+    );
+
+    static String extractAndValidateVersion(String metadataXml) {
+        if (metadataXml == null) {
+            throw new IllegalArgumentException("Empty maven-metadata.xml response");
+        }
+        int start = metadataXml.indexOf("<latest>");
+        int end = metadataXml.indexOf("</latest>");
+        if (start < 0 || end <= start + 8) {
+            throw new IllegalArgumentException("Missing <latest> tag in maven-metadata.xml");
+        }
+        return validateVersionString(metadataXml.substring(start + 8, end).trim());
+    }
+
+    static String validateVersionString(String version) {
+        if (version == null || !SAFE_VERSION_PATTERN.matcher(version).matches() || version.contains("..")) {
+            throw new IllegalArgumentException("Refusing invalid version identifier: " + version);
+        }
+        return version;
+    }
+
+    private static void runDirectProcess(List<String> commandArgs, boolean printOutput) throws ApplicationException {
         try {
+            ProcessBuilder pb = new ProcessBuilder(commandArgs);
+            pb.redirectErrorStream(true);
+            Process process = pb.start();
+            try (BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(process.getInputStream(), Charset.defaultCharset()))) {
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    if (printOutput) {
+                        System.out.println(line);
+                    }
+                }
+            }
+            int exitCode = process.waitFor();
+            if (exitCode != 0) {
+                throw new ApplicationException("Command execution failed with exit code: " + exitCode);
+            }
+        } catch (IOException e) {
+            throw new ApplicationException("Failed to execute process: " + e.getMessage(), e);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new ApplicationException("Process execution was interrupted", e);
+        }
+    }
+
+    private void bind(Dispatcher dispatcher, Context startupContext) {
+        try {
+            Configuration<String> cfg = getConfiguration() != null ? getConfiguration() : new Settings();
+            String remoteToken = resolveRemoteOption(startupContext, "--remote-token", "dispatcher.remote.token", cfg);
+            if (remoteToken == null || remoteToken.isEmpty()) {
+                String envToken = System.getenv("TINYSTRUCT_REMOTE_TOKEN");
+                remoteToken = envToken != null ? envToken.trim() : "";
+            }
+            if (remoteToken.isEmpty()) {
+                logger.severe("Refusing to start RMI remote access without authentication: "
+                        + "configure 'dispatcher.remote.token' in application.properties, "
+                        + "pass '--remote-token <secret>', or set TINYSTRUCT_REMOTE_TOKEN.");
+                return;
+            }
+
+            String bindHost = resolveRemoteOption(startupContext, "--remote-bind", "dispatcher.remote.bind", cfg);
+            if (bindHost == null || bindHost.isEmpty()) {
+                bindHost = "127.0.0.1";
+            }
+            String allowedSpec = cfg.get("dispatcher.remote.allowed.commands");
+            Set<String> allowedCommands = parseAllowedRemoteCommands(allowedSpec);
+
+            InetAddress bindAddress = InetAddress.getByName(bindHost);
+            // The stub tells clients where to connect, from java.rmi.server.hostname or else the
+            // machine's own address (often a LAN IP). With a loopback-only socket that address has
+            // no listener, so lookups work but every call fails; advertise the bound host instead.
+            if (!bindAddress.isAnyLocalAddress() && System.getProperty("java.rmi.server.hostname") == null) {
+                System.setProperty("java.rmi.server.hostname", bindHost);
+            }
+            RMIServerSocketFactory serverSocketFactory = new BoundServerSocketFactory(bindAddress);
+            GuardedRemoteDispatcher guarded = new GuardedRemoteDispatcher(dispatcher, remoteToken, allowedCommands);
+
             String name = "Dispatcher";
-            RemoteDispatcher stub =
-                    (RemoteDispatcher) UnicastRemoteObject.exportObject(dispatcher, 0);
-            Registry registry = LocateRegistry.createRegistry(1099);
-            registry.bind(name, stub);
-            logger.warning("It will be allowed to send commands to the machine with --host option.");
+            RemoteDispatcher stub = (RemoteDispatcher) UnicastRemoteObject.exportObject(
+                    guarded, 0, null, serverSocketFactory, RMI_INPUT_FILTER);
+            Registry registry = LocateRegistry.createRegistry(1099, null, serverSocketFactory);
+            registry.rebind(name, stub);
+            logger.warning("Deprecated RMI remote dispatcher bound on " + bindHost
+                    + ":1099 (token authentication and ObjectInputFilter enabled).");
         } catch (Exception e) {
-            System.err.println(e.getCause().getMessage());
+            logger.log(Level.SEVERE, "Failed to bind remote dispatcher: " + e.getMessage(), e);
+        }
+    }
+
+    private String resolveRemoteOption(Context startupContext, String cliKey, String configKey, Configuration<String> cfg) {
+        Context effectiveCtx = startupContext != null ? startupContext : getContext();
+        if (effectiveCtx != null && effectiveCtx.getAttribute(cliKey) != null) {
+            String val = effectiveCtx.getAttribute(cliKey).toString().trim();
+            if (!val.isEmpty() && !"true".equalsIgnoreCase(val)) {
+                return val;
+            }
+        }
+        String fromCfg = cfg != null ? cfg.get(configKey) : null;
+        return fromCfg != null ? fromCfg.trim() : "";
+    }
+
+    static Set<String> parseAllowedRemoteCommands(String spec) {
+        if (spec == null || spec.trim().isEmpty()) {
+            return Collections.emptySet();
+        }
+        Set<String> set = new HashSet<>();
+        for (String part : spec.split(",")) {
+            String trimmed = part.trim();
+            if (!trimmed.isEmpty()) {
+                set.add(trimmed);
+            }
+        }
+        return Collections.unmodifiableSet(set);
+    }
+
+    static final class BoundServerSocketFactory implements RMIServerSocketFactory {
+        private final InetAddress bindAddress;
+
+        BoundServerSocketFactory(InetAddress bindAddress) {
+            this.bindAddress = bindAddress;
+        }
+
+        @Override
+        public ServerSocket createServerSocket(int port) throws IOException {
+            return new ServerSocket(port, 50, bindAddress);
+        }
+
+        @Override
+        public boolean equals(Object o) {
+            return (this == o) || (o instanceof BoundServerSocketFactory
+                    && Objects.equals(bindAddress, ((BoundServerSocketFactory) o).bindAddress));
+        }
+
+        @Override
+        public int hashCode() {
+            return Objects.hashCode(bindAddress);
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    static final class GuardedRemoteDispatcher implements RemoteDispatcher {
+        private final Dispatcher delegate;
+        private final byte[] expectedTokenBytes;
+        private final Set<String> explicitlyAllowedCommands;
+
+        GuardedRemoteDispatcher(Dispatcher delegate, String expectedToken, Set<String> explicitlyAllowedCommands) {
+            if (expectedToken == null || expectedToken.trim().isEmpty()) {
+                throw new IllegalArgumentException("Remote dispatcher token must not be empty");
+            }
+            this.delegate = Objects.requireNonNull(delegate, "delegate");
+            this.expectedTokenBytes = expectedToken.getBytes(StandardCharsets.UTF_8);
+            this.explicitlyAllowedCommands = explicitlyAllowedCommands != null
+                    ? explicitlyAllowedCommands
+                    : Collections.emptySet();
+        }
+
+        private void verifyToken(String suppliedToken) throws RemoteException {
+            if (suppliedToken == null || !MessageDigest.isEqual(
+                    expectedTokenBytes, suppliedToken.getBytes(StandardCharsets.UTF_8))) {
+                throw new RemoteException("Unauthorized remote dispatcher invocation");
+            }
+        }
+
+        static boolean isCommandPermitted(String command, Set<String> explicitlyAllowed) {
+            if (command == null || command.trim().isEmpty()) {
+                return true; // --version / help check
+            }
+            String normalized = command.trim();
+            while (normalized.startsWith("/")) {
+                normalized = normalized.substring(1);
+            }
+            int slash = normalized.indexOf('/');
+            String rootCommand = slash >= 0 ? normalized.substring(0, slash) : normalized;
+            if (explicitlyAllowed != null && (explicitlyAllowed.contains(normalized) || explicitlyAllowed.contains(rootCommand))) {
+                return true;
+            }
+            return DEFAULT_ALLOWED_REMOTE_COMMANDS.contains(rootCommand);
+        }
+
+        @Override
+        public Object execute(String command, Context context) throws RemoteException {
+            if (context == null) {
+                throw new RemoteException("Missing execution context");
+            }
+            Object tokenAttr = context.getAttribute("--remote-token");
+            verifyToken(tokenAttr != null ? tokenAttr.toString() : null);
+
+            if (!isCommandPermitted(command, explicitlyAllowedCommands)) {
+                throw new RemoteException("Command '" + command + "' is blocked for remote execution");
+            }
+
+            // Force CLI mode and scrub raw token before delegating
+            boolean noCommand = command == null || command.trim().isEmpty();
+            ApplicationContext sanitized = new ApplicationContext();
+            for (String name : context.getAttributeNames()) {
+                if ("--remote-token".equals(name) || "--mode".equals(name)) {
+                    continue;
+                }
+                if (noCommand && !REMOTE_NO_COMMAND_ATTRIBUTES.contains(name)) {
+                    continue; // e.g. --settings would print the configuration, secrets included
+                }
+                sanitized.setAttribute(name, context.getAttribute(name));
+            }
+            sanitized.setAttribute("--mode", Action.Mode.CLI.name());
+            return delegate.execute(command, sanitized);
+        }
+
+        @Override
+        public void install(Configuration<String> config, List<String> list) throws RemoteException {
+            String suppliedToken = config != null ? config.get("dispatcher.remote.token") : null;
+            verifyToken(suppliedToken);
+            if (!explicitlyAllowedCommands.contains("install")) {
+                throw new RemoteException("Remote application installation is disabled by default");
+            }
+            // Install using the server's own configuration so remote callers cannot overwrite server settings.
+            Configuration<String> serverConfig = delegate.getConfiguration() != null
+                    ? delegate.getConfiguration()
+                    : new Settings();
+            delegate.install(serverConfig, list);
+        }
+    }
+
+    /**
+     * Minimal serializable token carrier for remote {@code --import} calls so client-side
+     * {@link Settings} secrets are never shipped over RMI.
+     */
+    static final class RemoteInstallCredentials implements Configuration<String> {
+        private static final long serialVersionUID = 1L;
+        private final String remoteToken;
+
+        RemoteInstallCredentials(String remoteToken) {
+            this.remoteToken = remoteToken != null ? remoteToken : "";
+        }
+
+        @Override
+        public String get(String property) {
+            return "dispatcher.remote.token".equals(property) ? remoteToken : "";
+        }
+
+        @Override
+        public String getOrDefault(String key, String defaultValue) {
+            String val = get(key);
+            return val.isEmpty() ? defaultValue : val;
+        }
+
+        @Override
+        public void set(String property, String value) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public void setIfAbsent(String key, String value) {
+            throw new UnsupportedOperationException();
+        }
+
+        @Override
+        public Set<String> propertyNames() {
+            return remoteToken.isEmpty() ? Collections.emptySet() : Set.of("dispatcher.remote.token");
+        }
+
+        @Override
+        public void remove(String key) {
+            throw new UnsupportedOperationException();
         }
     }
 

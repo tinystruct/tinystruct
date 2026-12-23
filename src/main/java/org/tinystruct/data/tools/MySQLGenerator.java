@@ -66,6 +66,8 @@ public class MySQLGenerator implements Generator {
 
     @Override
     public void create(String className, String table) throws ApplicationException {
+        SQLIdentifier.requireJavaClassName(className);
+        SQLIdentifier.requireName(table);
         StringBuilder java_member_declaration = new StringBuilder();
         StringBuilder java_method_declaration = new StringBuilder();
         StringBuilder java_method_setdata = new StringBuilder();
@@ -75,7 +77,7 @@ public class MySQLGenerator implements Generator {
         String lineSeparator = System.lineSeparator();
 
         // Singularize className if it's plural
-        className = StringUtilities.singularize(className);
+        className = SQLIdentifier.requireJavaClassName(StringUtilities.singularize(className));
 
         Element rootElement = new Element("mapping");
         Element classElement = rootElement.addElement("class");

@@ -53,34 +53,10 @@ public class POP3Connection implements Connection {
     private void init() throws ApplicationException {
         this.id = java.util.UUID.randomUUID().toString().replace("-", "");
 
-        /**
-         * Load Configuration
-         */
-        Properties props = System.getProperties();
-
-        boolean isSSL = Boolean.valueOf(this.config.get("mail.smtp.starttls.enable"));
-
-        String POP3_SOCKETFACTORY_PORT = this.config.get("mail.pop3.socketFactory.port");
-
         this.username = this.config.get("mail.smtp.username");
         this.password = this.config.get("mail.smtp.password");
-
-        props.setProperty("mail.store.protocol", this.config.get("mail.store.protocol"));
-        if (isSSL) {
-//            Security.addProvider(new com.sun.net.ssl.internal.ssl.Provider());
-
-            props.setProperty("mail.pop3.socketFactory.class", "javax.net.ssl.SSLSocketFactory");
-            props.setProperty("mail.pop3.socketFactory.fallback", "false");
-            props.setProperty("mail.pop3.socketFactory.port", POP3_SOCKETFACTORY_PORT);
-        }
-
-        String host = this.config.get("mail.pop3.host").trim(),
-                port = this.config.get("mail.pop3.port").trim(),
-                autho = this.config.get("mail.pop3.auth").trim();
-
-        props.setProperty("mail.pop3.host", host.isEmpty() ? "localhost" : host); // eg. smtp.gmail.com
-        props.setProperty("mail.pop3.port", port.isEmpty() ? "995" : port); // eg. // 443
-        props.setProperty("mail.pop3.auth", autho.isEmpty() ? "false" : autho); // "true" or "false"
+        Properties props = buildSessionProperties(this.config);
+        String autho = props.getProperty("mail.pop3.auth", "false");
 
         if ("true".equalsIgnoreCase(autho)) {
             jakarta.mail.Authenticator auth = new jakarta.mail.Authenticator() {
@@ -101,6 +77,40 @@ public class POP3Connection implements Connection {
         } catch (MessagingException e) {
             throw new ApplicationException(e.getMessage(), e);
         }
+    }
+
+    static Properties buildSessionProperties(Configuration<String> cfg) {
+        // Use a dedicated Properties instance; never mutate JVM-wide System.getProperties().
+        Properties props = new Properties();
+        boolean isSSL = Boolean.parseBoolean(cfg.get("mail.smtp.starttls.enable"))
+                || Boolean.parseBoolean(cfg.get("mail.pop3.ssl.enable"));
+        String socketFactoryPort = cfg.get("mail.pop3.socketFactory.port");
+        String protocol = cfg.get("mail.store.protocol");
+        if (protocol != null && !protocol.trim().isEmpty()) {
+            props.setProperty("mail.store.protocol", protocol.trim());
+        }
+
+        // Enforce server certificate hostname verification to prevent TLS MITM.
+        props.setProperty("mail.pop3.ssl.checkserveridentity", "true");
+        props.setProperty("mail.pop3s.ssl.checkserveridentity", "true");
+
+        if (isSSL) {
+            props.setProperty("mail.pop3.ssl.enable", "true");
+            if (socketFactoryPort != null && !socketFactoryPort.trim().isEmpty()) {
+                props.setProperty("mail.pop3.socketFactory.class", "javax.net.ssl.SSLSocketFactory");
+                props.setProperty("mail.pop3.socketFactory.fallback", "false");
+                props.setProperty("mail.pop3.socketFactory.port", socketFactoryPort.trim());
+            }
+        }
+
+        String host = cfg.get("mail.pop3.host") != null ? cfg.get("mail.pop3.host").trim() : "";
+        String port = cfg.get("mail.pop3.port") != null ? cfg.get("mail.pop3.port").trim() : "";
+        String autho = cfg.get("mail.pop3.auth") != null ? cfg.get("mail.pop3.auth").trim() : "";
+
+        props.setProperty("mail.pop3.host", host.isEmpty() ? "localhost" : host);
+        props.setProperty("mail.pop3.port", port.isEmpty() ? "995" : port);
+        props.setProperty("mail.pop3.auth", autho.isEmpty() ? "false" : autho);
+        return props;
     }
 
     public Store getStore() throws ApplicationException {

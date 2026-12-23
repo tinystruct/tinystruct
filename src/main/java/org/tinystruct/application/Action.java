@@ -237,6 +237,31 @@ public class Action implements org.tinystruct.application.Method<Object> {
     }
 
     /**
+     * Returns the current thread-local {@link Context} bound to the underlying application, if any.
+     */
+    public Context getContext() {
+        return this.app != null ? this.app.getContext() : null;
+    }
+
+    /**
+     * Restores the application's thread-local {@link Context} to {@code previous} (removing it
+     * when {@code previous} is {@code null}) so pooled worker threads do not retain stale
+     * request/session/auth references after an action finishes or throws.
+     */
+    public void restoreContext(Context previous) {
+        if (this.app == null) {
+            return;
+        }
+        if (previous != null) {
+            this.app.setContext(previous);
+        } else if (this.app instanceof org.tinystruct.AbstractApplication) {
+            this.app.destroy();
+        } else {
+            this.app.setContext(null);
+        }
+    }
+
+    /**
      * Get the URL pattern associated with the action.
      *
      * @return The URL pattern.

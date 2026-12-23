@@ -84,15 +84,32 @@ public class JWTManagerTest {
             e.printStackTrace();
         }
 
-        // Set timezone to UTC to ensure there's some clock skew if the system is not in
-        // UTC
-        jwtManager.withTimezone(ZoneId.of("UTC"));
+        // Configure explicit bounded clock skew (30s) rather than deprecated timezone offset
+        jwtManager.withClockSkew(java.time.Duration.ofSeconds(30));
 
         // Parsing the token should NOT throw ExpiredJwtException because of clock skew
         assertDoesNotThrow(() -> jwtManager.parseToken(token));
 
         Jws<Claims> parsedToken = jwtManager.parseToken(token);
         assertEquals(SUBJECT, parsedToken.getPayload().getSubject());
+    }
+
+    @Test
+    @SuppressWarnings("deprecation")
+    public void testExplicitClockSkewAndAheadBehindTimezones() {
+        // Explicit large clock skew is honored without artificial clamping
+        jwtManager.withClockSkewSeconds(7_200L);
+        assertEquals(7_200L, jwtManager.getClockSkewSeconds());
+
+        // Negative clock skew is rejected
+        assertThrows(IllegalArgumentException.class, () -> jwtManager.withClockSkewSeconds(-1L));
+
+        // Timezones both ahead of and behind the system timezone produce a non-negative skew
+        // (previously a timezone ahead of systemDefault produced negative skew and crashed JJWT)
+        assertDoesNotThrow(() -> jwtManager.withTimezone(ZoneId.of("Pacific/Kiritimati"))); // UTC+14
+        assertTrue(jwtManager.getClockSkewSeconds() >= 0L);
+        assertDoesNotThrow(() -> jwtManager.withTimezone(ZoneId.of("Pacific/Niue"))); // UTC-11
+        assertTrue(jwtManager.getClockSkewSeconds() >= 0L);
     }
 
     @Test

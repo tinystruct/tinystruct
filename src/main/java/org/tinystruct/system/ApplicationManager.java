@@ -25,7 +25,7 @@ import java.util.StringTokenizer;
 import java.util.concurrent.ConcurrentHashMap;
 
 public final class ApplicationManager {
-    public static final String VERSION = "1.8.3";
+    public static final String VERSION = "1.8.4";
     private static final ConcurrentHashMap<String, Application> applications = new ConcurrentHashMap<>();
     private static final ActionRegistry ROUTE_REGISTRY_INSTANCE = ActionRegistry.getInstance();
     private static Configuration<String> settings;
@@ -283,12 +283,19 @@ public final class ApplicationManager {
             throw new ApplicationException("The action is not allowed to be executed.", 400);
         }
 
+        Context previous = action.getContext();
         if (context != null) {
             context.setAttribute("REQUEST_PATH", path);
             action.setContext(context);
         }
 
-        return action.execute();
+        try {
+            return action.execute();
+        } finally {
+            if (context != null) {
+                action.restoreContext(previous);
+            }
+        }
     }
 
     /**

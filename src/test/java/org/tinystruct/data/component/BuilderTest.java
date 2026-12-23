@@ -446,25 +446,6 @@ public class BuilderTest {
     }
 
     @Test
-    void testToStringUsesOverriddenToStringOfNestedSubclasses() {
-        Builder custom = new Builder() {
-            @Override
-            public String toString() {
-                return "{\"custom\":true}";
-            }
-        };
-        Builders customList = new Builders() {
-            @Override
-            public String toString() {
-                return "[\"custom\"]";
-            }
-        };
-
-        assertEquals("{\"b\":{\"custom\":true}}", new Builder().put("b", custom).toString());
-        assertEquals("{\"l\":[\"custom\"]}", new Builder().put("l", customList).toString());
-    }
-
-    @Test
     void testToStringWritesNestedBuilderAndBuilders() {
         Builders list = new Builders();
         list.add(new Builder().put("id", 1));

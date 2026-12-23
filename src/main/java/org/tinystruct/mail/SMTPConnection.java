@@ -44,32 +44,10 @@ public class SMTPConnection implements Connection {
     private void init() throws ApplicationException {
         this.id = java.util.UUID.randomUUID().toString().replace("-", "");
 
-        /**
-         * Load Configuration
-         */
-        Properties props = System.getProperties();
-
-        boolean isSSL = Boolean.parseBoolean(this.config.get("mail.smtp.starttls.enable"));
-        String socketFactoryPort = this.config.get("mail.smtp.socketFactory.port");
-
         this.username = this.config.get("mail.smtp.username");
         this.password = this.config.get("mail.smtp.password");
-
-        if (isSSL) {
-//            Security.addProvider(new com.sun.net.ssl.internal.ssl.Provider());
-            props.setProperty("mail.smtp.socketFactory.class", "javax.net.ssl.SSLSocketFactory");
-            props.setProperty("mail.smtp.socketFactory.fallback", "false");
-            props.setProperty("mail.smtp.socketFactory.port",  socketFactoryPort);
-        }
-
-        String host = this.config.get("mail.smtp.host"),
-                port = this.config.get("mail.smtp.port"),
-                auth = this.config.get("mail.smtp.auth"),
-                from = this.config.get("mail.smtp.from");
-        props.setProperty("mail.smtp.from", from.isEmpty() ? this.username : from);
-        props.setProperty("mail.smtp.host", host.isEmpty() ? "localhost" : host); // eg. smtp.gmail.com
-        props.setProperty("mail.smtp.port", port.isEmpty() ? "25" : port); // eg. // 443
-        props.setProperty("mail.smtp.auth", auth.isEmpty() ? "false" : auth); // "true" or "false"
+        Properties props = buildSessionProperties(this.config, this.username);
+        String auth = props.getProperty("mail.smtp.auth", "false");
 
         if ("true".equalsIgnoreCase(auth)) {
             jakarta.mail.Authenticator authenticator = new jakarta.mail.Authenticator() {
@@ -90,7 +68,39 @@ public class SMTPConnection implements Connection {
         } catch (MessagingException e) {
             throw new ApplicationException(e.getMessage(), e);
         }
+    }
 
+    static Properties buildSessionProperties(Configuration<String> cfg, String defaultUsername) {
+        // Use a dedicated Properties instance; never mutate JVM-wide System.getProperties().
+        Properties props = new Properties();
+        boolean startTls = Boolean.parseBoolean(cfg.get("mail.smtp.starttls.enable"));
+        String socketFactoryPort = cfg.get("mail.smtp.socketFactory.port");
+
+        // Enforce server certificate hostname verification to prevent TLS MITM.
+        props.setProperty("mail.smtp.ssl.checkserveridentity", "true");
+        props.setProperty("mail.smtps.ssl.checkserveridentity", "true");
+
+        if (startTls) {
+            props.setProperty("mail.smtp.starttls.enable", "true");
+            props.setProperty("mail.smtp.starttls.required", "true");
+            if (socketFactoryPort != null && !socketFactoryPort.trim().isEmpty()) {
+                props.setProperty("mail.smtp.socketFactory.class", "javax.net.ssl.SSLSocketFactory");
+                props.setProperty("mail.smtp.socketFactory.fallback", "false");
+                props.setProperty("mail.smtp.socketFactory.port", socketFactoryPort.trim());
+            }
+        }
+
+        String host = cfg.get("mail.smtp.host");
+        String port = cfg.get("mail.smtp.port");
+        String auth = cfg.get("mail.smtp.auth");
+        String from = cfg.get("mail.smtp.from");
+
+        String effectiveFrom = (from != null && !from.isEmpty()) ? from : (defaultUsername != null ? defaultUsername : "");
+        props.setProperty("mail.smtp.from", effectiveFrom);
+        props.setProperty("mail.smtp.host", (host == null || host.isEmpty()) ? "localhost" : host);
+        props.setProperty("mail.smtp.port", (port == null || port.isEmpty()) ? "25" : port);
+        props.setProperty("mail.smtp.auth", (auth == null || auth.isEmpty()) ? "false" : auth);
+        return props;
     }
 
     public Transport getTransport() throws ApplicationException {

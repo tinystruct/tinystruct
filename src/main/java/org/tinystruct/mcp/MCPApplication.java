@@ -35,6 +35,41 @@ public abstract class MCPApplication extends AbstractApplication {
     protected final Map<String, SessionState> sessionStates = new ConcurrentHashMap<>();
     protected final Map<String, Object> sessionMap = new ConcurrentHashMap<>(); // sessionId -> user info or state
     private static final ThreadLocal<String> currentSessionId = new ThreadLocal<>();
+    /** Conversation of the JSON-RPC request being handled on this thread. */
+    private static final ThreadLocal<String> currentConversationId = new ThreadLocal<>();
+
+    /**
+     * The {@code Mcp-Conversation-Id} header of a request, or {@code null} if absent or empty.
+     */
+    private static String conversationIdOf(Request request) {
+        if (request == null || request.headers() == null) {
+            return null;
+        }
+        Object value = request.headers().get(Header.value0f(Http.CONVERSATION_ID));
+        String id = value != null ? value.toString().trim() : "";
+        return id.isEmpty() ? null : id;
+    }
+
+    /**
+     * The conversation of the JSON-RPC request being handled, as returned to the client in
+     * {@code Mcp-Conversation-Id}. Only set while {@code handleRpcRequest} runs.
+     */
+    protected String getConversationId() {
+        return currentConversationId.get();
+    }
+
+    /**
+     * Pushes a message to the SSE stream of the conversation that sent the current JSON-RPC
+     * request. Other conversations of the same user session do not receive it.
+     *
+     * @param message the message to send
+     */
+    protected void pushToConversation(Builder message) {
+        String sessionId = currentSessionId.get();
+        if (sessionId != null) {
+            MCPPushManager.getInstance().push(sessionId, currentConversationId.get(), message);
+        }
+    }
 
     // Generic registries for tools, resources, prompts, and custom RPC handlers
     protected final Map<String, MCPTool> tools = new java.util.concurrent.ConcurrentHashMap<>();
@@ -164,15 +199,43 @@ public abstract class MCPApplication extends AbstractApplication {
      * @param request  The HTTP request
      * @param response The HTTP response
      * @return endpoint information as a Builder
+     * @throws ApplicationException with status 401 if the request is not authorized
      */
     @Action(value = Endpoints.SSE, mode = Action.Mode.HTTP_GET, description = "Establish SSE connection and return endpoint")
-    public Builder handleSseConnect(Request request, Response response) {
-        if (request.headers() != null && request.headers().get(Header.value0f(Http.CONVERSATION_ID)) != null) {
-            String conversationId = request.headers().get(Header.value0f(Http.CONVERSATION_ID)).toString();
-            MCPPushManager.getInstance().setIdentifier(conversationId);
+    public Builder handleSseConnect(Request request, Response response) throws ApplicationException {
+        if (this.authHandler != null) {
+            try {
+                authHandler.validateAuthHeader(request);
+            } catch (SecurityException e) {
+                if (response != null) {
+                    response.setStatus(ResponseStatus.UNAUTHORIZED);
+                }
+                // Throw rather than return an error payload: a server that only checks for an
+                // exception (Tomcat, Undertow, Netty) would otherwise open the stream and
+                // register the client, which then receives broadcasts without authenticating.
+                ApplicationException unauthorized = new ApplicationException("Unauthorized", 401);
+                unauthorized.initCause(e);
+                throw unauthorized;
+            }
+        }
+
+        String conversationId = conversationIdOf(request);
+        if (conversationId != null) {
+            if (!MCPPushManager.isValidConversationId(conversationId)) {
+                throw new ApplicationException("Invalid " + Http.CONVERSATION_ID, 400);
+            }
+            if (getContext() != null) {
+                getContext().setAttribute(Http.CONVERSATION_ID, conversationId);
+                // Every server registers the stream under context.getId() after this action
+                // returns. Giving each conversation its own key keeps one user session's
+                // conversations on separate streams, without a global prefix they could overwrite.
+                getContext().setId(MCPPushManager.streamKey(getContext().getId(), conversationId));
+            }
         }
         // Signal to the SSE handler which push manager to use for this connection
-        getContext().setAttribute("sse.push.manager", MCPPushManager.getInstance());
+        if (getContext() != null) {
+            getContext().setAttribute("sse.push.manager", MCPPushManager.getInstance());
+        }
         Builder initial = new Builder();
         initial.put("type", "connect");
         return initial;
@@ -206,6 +269,16 @@ public abstract class MCPApplication extends AbstractApplication {
                     if (getSessionState() != SessionState.READY) {
                         response.setStatus(ResponseStatus.BAD_REQUEST);
                         return jsonRpcHandler.createErrorResponse("Not in ready state", ErrorCodes.NOT_INITIALIZED);
+                    }
+                    String conversationId = conversationIdOf(request);
+                    if (conversationId != null) {
+                        // Closing one conversation leaves the session and its other streams alone.
+                        if (!MCPPushManager.isValidConversationId(conversationId)) {
+                            response.setStatus(ResponseStatus.BAD_REQUEST);
+                            return jsonRpcHandler.createErrorResponse("Invalid " + Http.CONVERSATION_ID, ErrorCodes.INVALID_REQUEST);
+                        }
+                        MCPPushManager.getInstance().remove(sessionId, conversationId);
+                        return new Builder().put("status", "disconnected").toString();
                     }
                     disconnect(sessionId);
                 } finally {
@@ -243,11 +316,15 @@ public abstract class MCPApplication extends AbstractApplication {
             // Validate authentication
             authHandler.validateAuthHeader(request);
 
-            // Session management: extract or assign sessionId
-            Object mcpConversationId = request.headers().get(Header.value0f(Http.CONVERSATION_ID));
-            if (mcpConversationId != null && !mcpConversationId.toString().isEmpty()) {
-                response.addHeader(Http.CONVERSATION_ID, mcpConversationId);
+            // Session management: extract or assign sessionId, and the conversation within it
+            String conversationId = conversationIdOf(request);
+            if (conversationId != null && MCPPushManager.isValidConversationId(conversationId)) {
+                response.addHeader(Http.CONVERSATION_ID, conversationId);
+                currentConversationId.set(conversationId);
             } else {
+                // Missing, or not usable in a stream key / response header: offer a new conversation
+                // id. This request itself has none, so pushToConversation uses the session's
+                // default stream, which is where its SSE connection (if any) was registered.
                 response.addHeader(Http.CONVERSATION_ID, UUID.randomUUID());
             }
 
@@ -294,6 +371,7 @@ public abstract class MCPApplication extends AbstractApplication {
                     ErrorCodes.INTERNAL_ERROR);
         } finally {
             currentSessionId.remove();
+            currentConversationId.remove();
             long elapsed = System.currentTimeMillis() - startTime;
             LOGGER.info(String.format("MCP Request processed | Session: %s | Method: %s | Time: %dms", 
                     sessionId != null ? sessionId : "none", method, elapsed));
@@ -445,7 +523,8 @@ public abstract class MCPApplication extends AbstractApplication {
         if (sessionId != null) {
             sessionMap.remove(sessionId);
             sessionStates.put(sessionId, SessionState.DISCONNECTED);
-            MCPPushManager.getInstance().remove(sessionId);
+            // The session is over: close its default stream and those of all its conversations.
+            MCPPushManager.getInstance().removeSession(sessionId);
             LOGGER.info("Shutdown session: " + sessionId);
         }
     }

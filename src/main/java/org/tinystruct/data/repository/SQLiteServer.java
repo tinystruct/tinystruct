@@ -18,6 +18,7 @@ package org.tinystruct.data.repository;
 import org.tinystruct.ApplicationException;
 import org.tinystruct.data.DatabaseOperator;
 import org.tinystruct.data.component.*;
+import org.tinystruct.data.tools.SQLIdentifier;
 
 import java.sql.Date;
 import java.sql.PreparedStatement;
@@ -36,6 +37,7 @@ public class SQLiteServer extends AbstractDataRepository {
     @Override
     public boolean append(Field ready_fields, String table)
             throws ApplicationException {
+        SQLIdentifier.requireTable(table);
         String dot = ",", currentProperty;
         StringBuilder expressions = new StringBuilder(), values = new StringBuilder();
         FieldInfo currentField;
@@ -51,11 +53,12 @@ public class SQLiteServer extends AbstractDataRepository {
             }
 
             fieldNames.add(currentProperty);
+            String colName = SQLIdentifier.requireName(currentField.getColumnName());
 
             if (expressions.isEmpty())
-                expressions.append("[").append(currentField.getColumnName()).append("]");
+                expressions.append("[").append(colName).append("]");
             else
-                expressions.append(dot).append("[").append(currentField.getColumnName()).append("]");
+                expressions.append(dot).append("[").append(colName).append("]");
 
             if (values.isEmpty())
                 values.append('?');
@@ -116,6 +119,7 @@ public class SQLiteServer extends AbstractDataRepository {
      */
     @Override
     public Object appendAndGetId(Field ready_fields, String table) throws ApplicationException {
+        SQLIdentifier.requireTable(table);
         String dot = ",", currentProperty;
         StringBuilder expressions = new StringBuilder(), values = new StringBuilder();
         FieldInfo currentField;
@@ -130,11 +134,12 @@ public class SQLiteServer extends AbstractDataRepository {
             }
 
             fieldNames.add(currentProperty);
+            String colName = SQLIdentifier.requireName(currentField.getColumnName());
 
             if (expressions.isEmpty())
-                expressions.append("[").append(currentField.getColumnName()).append("]");
+                expressions.append("[").append(colName).append("]");
             else
-                expressions.append(dot).append("[").append(currentField.getColumnName()).append("]");
+                expressions.append(dot).append("[").append(colName).append("]");
 
             if (values.isEmpty())
                 values.append('?');
@@ -192,6 +197,7 @@ public class SQLiteServer extends AbstractDataRepository {
     @Override
     public boolean update(Field ready_fields, String table)
             throws ApplicationException {
+        SQLIdentifier.requireTable(table);
         String dot = ",", currentProperty;
         StringBuilder expressions = new StringBuilder();
         FieldInfo currentField;
@@ -209,11 +215,12 @@ public class SQLiteServer extends AbstractDataRepository {
             }
 
             if (currentField.value() != null) {
+                String colName = SQLIdentifier.requireName(currentField.getColumnName());
                 fieldNames.add(currentProperty);
                 if (expressions.isEmpty())
-                    expressions.append("[").append(currentField.getColumnName()).append("]").append("=?");
+                    expressions.append("[").append(colName).append("]").append("=?");
                 else
-                    expressions.append(dot).append("[").append(currentField.getColumnName()).append("]").append("=?");
+                    expressions.append(dot).append("[").append(colName).append("]").append("=?");
             }
         }
 

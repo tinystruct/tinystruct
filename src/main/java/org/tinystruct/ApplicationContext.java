@@ -17,11 +17,14 @@ package org.tinystruct;
 
 import org.tinystruct.application.Context;
 
+import java.io.ObjectStreamException;
 import java.util.Collection;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.BiConsumer;
+import java.util.function.BiFunction;
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 /**
@@ -38,7 +41,7 @@ public final class ApplicationContext extends HashMap<String, Object> implements
      * Optional lazy supplier used to materialize the context ID only when requested,
      * avoiding cryptographic random ID generation on stateless requests that never read it.
      */
-    private Supplier<String> idSupplier;
+    private transient Supplier<String> idSupplier;
 
     /**
      * Creates a new context backed by a compact initial map capacity sized for standard
@@ -51,7 +54,8 @@ public final class ApplicationContext extends HashMap<String, Object> implements
     /**
      * Registers a lazy supplier for this context's identifier. The supplier is invoked at most once,
      * the first time the id is read in any way: {@link #getId()}, {@link #getAttribute(String)}, or a
-     * map operation such as {@code get("Id")}, {@code containsKey}, iteration or {@code toString()}.
+     * map operation such as {@code get("Id")}, {@code containsKey}, {@code putIfAbsent},
+     * {@code computeIfAbsent}, iteration, {@code toString()} or serialization.
      * It is dropped when an id is set explicitly via {@link #setId(String)} or {@code put("Id", ...)}.
      *
      * @param idSupplier supplier producing the context identifier on demand
@@ -207,10 +211,78 @@ public final class ApplicationContext extends HashMap<String, Object> implements
         super.forEach(action);
     }
 
+    /*
+     * HashMap implements these without calling get/put/remove, so they would otherwise see the id
+     * as absent while the supplier is pending.
+     */
+    @Override
+    public Object putIfAbsent(String key, Object value) {
+        if (this.idSupplier != null && ID.equals(key)) materializeId();
+        return super.putIfAbsent(key, value);
+    }
+
+    @Override
+    public boolean remove(Object key, Object value) {
+        if (this.idSupplier != null && ID.equals(key)) materializeId();
+        return super.remove(key, value);
+    }
+
+    @Override
+    public Object replace(String key, Object value) {
+        if (this.idSupplier != null && ID.equals(key)) materializeId();
+        return super.replace(key, value);
+    }
+
+    @Override
+    public boolean replace(String key, Object oldValue, Object newValue) {
+        if (this.idSupplier != null && ID.equals(key)) materializeId();
+        return super.replace(key, oldValue, newValue);
+    }
+
+    @Override
+    public Object computeIfAbsent(String key, Function<? super String, ?> mappingFunction) {
+        if (this.idSupplier != null && ID.equals(key)) materializeId();
+        return super.computeIfAbsent(key, mappingFunction);
+    }
+
+    @Override
+    public Object computeIfPresent(String key, BiFunction<? super String, ? super Object, ?> remappingFunction) {
+        if (this.idSupplier != null && ID.equals(key)) materializeId();
+        return super.computeIfPresent(key, remappingFunction);
+    }
+
+    @Override
+    public Object compute(String key, BiFunction<? super String, ? super Object, ?> remappingFunction) {
+        if (this.idSupplier != null && ID.equals(key)) materializeId();
+        return super.compute(key, remappingFunction);
+    }
+
+    @Override
+    public Object merge(String key, Object value, BiFunction<? super Object, ? super Object, ?> remappingFunction) {
+        if (this.idSupplier != null && ID.equals(key)) materializeId();
+        return super.merge(key, value, remappingFunction);
+    }
+
+    @Override
+    public void replaceAll(BiFunction<? super String, ? super Object, ?> function) {
+        materializeId();
+        super.replaceAll(function);
+    }
+
     @Override
     public Object clone() {
         // A copy must not run the supplier a second time and end up with a different id.
         materializeId();
         return super.clone();
+    }
+
+    /**
+     * The supplier is transient, so the id is stored before serialization writes the entries
+     * (HashMap writes them before any subclass writeObject would run); a deserialized context then
+     * has the same id instead of none.
+     */
+    private Object writeReplace() throws ObjectStreamException {
+        materializeId();
+        return this;
     }
 }

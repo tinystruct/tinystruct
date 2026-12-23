@@ -72,10 +72,11 @@ class FTPResponse implements URLResponse {
         // Basic implementation - can be enhanced based on specific FTP requirements
         this.statusCode = 200; // Default success status
         
-        // Read the response body
+        // Read the response body with size cap
+        long maxBytes = FileHandler.resolveConfiguredMaxBytes();
         try (InputStream inputStream = connection.getInputStream()) {
-            byte[] bytes = inputStream.readAllBytes();
-            this.body = new String(bytes);
+            byte[] bytes = HTTPHandler.readBoundedBytes(inputStream, maxBytes);
+            this.body = new String(bytes, java.nio.charset.StandardCharsets.UTF_8);
         }
         
         // Get headers

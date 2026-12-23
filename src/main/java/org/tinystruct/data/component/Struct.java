@@ -18,6 +18,7 @@ package org.tinystruct.data.component;
 import org.tinystruct.ApplicationException;
 
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 
 /**
  * Struct interface defines the contract for structured data parsing and manipulation.
@@ -70,9 +71,12 @@ public interface Struct {
     String toString();
 
     /**
-     * Converts the structure to UTF-8 JSON bytes in a {@link ByteBuffer}.
+     * Converts the structure to UTF-8 JSON bytes in a {@link ByteBuffer}, for writing to an HTTP
+     * response. The default encodes {@link #toString()}; implementations may write the bytes directly.
      *
      * @return A {@link ByteBuffer} positioned at 0 with limit equal to the UTF-8 byte length
      */
-    ByteBuffer toByteBuffer();
+    default ByteBuffer toByteBuffer() {
+        return ByteBuffer.wrap(toString().getBytes(StandardCharsets.UTF_8));
+    }
 }

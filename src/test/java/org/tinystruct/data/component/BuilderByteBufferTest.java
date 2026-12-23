@@ -72,23 +72,15 @@ class BuilderByteBufferTest {
         child.put("charArr", new char[]{'a', '"', '\\', '\n', '中', '\u0002'});
         child.put("nestedArr", new int[][]{{1, 2}, {3, 4}});
 
-        Builder customSub = new Builder() {
-            @Override
-            public String toString() {
-                return "{\"custom\":true}";
-            }
-        };
-
         Builders list = new Builders();
         list.add(child);
         list.add(new Builder("item-2"));
         list.add(Builder.ofNull());
-        list.add(customSub);
+        list.add(null);
 
         Builder root = new Builder();
         root.put("key\"with\\escape", "val");
         root.put("items", list);
-        root.put("sub", customSub);
         root.put("mixedArray", new Object[]{new Builder("b"), list, 99, 100L, true, 'z', null});
 
         assertMatchesToString(root);

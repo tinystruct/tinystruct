@@ -12,11 +12,15 @@ import java.security.spec.X509EncodedKeySpec;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
-import java.time.ZonedDateTime;
 import java.util.Base64;
 import java.util.Date;
+import java.util.Objects;
+import java.util.logging.Logger;
 
 public class JWTManager {
+    private static final Logger logger = Logger.getLogger(JWTManager.class.getName());
+    /** Threshold above which a warning is logged (explicit values are still honored, not clamped). */
+    private static final long LARGE_CLOCK_SKEW_WARN_SECONDS = 300L;
     /** Thrown when a token is rejected by an explicit TokenGuard deny pattern. */
     public static class BlockedTokenException extends JwtException {
         public BlockedTokenException(String message) {
@@ -111,22 +115,62 @@ public class JWTManager {
     }
 
     /**
-     * Sets the timezone and calculates the clock skew in seconds.
-     * This method allows for a leeway in the token's expiration time to account for
-     * clock differences between machines.
+     * Configures the allowed clock skew between machines when verifying {@code exp}/{@code nbf}.
+     * Negative values are rejected; large values log a warning but are honored as configured.
+     *
+     * @param skew allowed clock skew duration
+     * @return this JWTManager instance
+     */
+    public JWTManager withClockSkew(Duration skew) {
+        Objects.requireNonNull(skew, "Clock skew duration cannot be null");
+        return withClockSkewSeconds(skew.getSeconds());
+    }
+
+    /**
+     * Configures the allowed clock skew in seconds. Any non-negative value explicitly configured
+     * by the caller is honored.
+     *
+     * @param seconds allowed clock skew in seconds (must be {@code >= 0})
+     * @return this JWTManager instance
+     */
+    public JWTManager withClockSkewSeconds(long seconds) {
+        if (seconds < 0) {
+            throw new IllegalArgumentException("Clock skew seconds cannot be negative: " + seconds);
+        }
+        if (seconds > LARGE_CLOCK_SKEW_WARN_SECONDS) {
+            logger.warning("Configured JWT clock skew is large (" + seconds + "s); expired tokens will remain "
+                    + "accepted for up to this window.");
+        }
+        this.clockSkew = seconds;
+        return this;
+    }
+
+    public long getClockSkewSeconds() {
+        return this.clockSkew;
+    }
+
+    /**
+     * Sets clock skew from the wall-clock offset between {@code zoneId} and the system timezone.
+     * <p>
+     * Note: standard RFC 7519 JWT {@code exp}/{@code iat} claims are UTC epoch seconds and are
+     * unaffected by machine timezones; prefer {@link #withClockSkew(Duration)} (or
+     * {@code jwt.clock.skew.seconds}) for normal clock drift, and only use {@code withTimezone}
+     * when interoperating with non-UTC token issuers. Uses {@link Math#abs(long)} so timezones
+     * ahead of the system timezone do not produce a negative skew (which JJWT rejects).
      *
      * @param zoneId The timezone ID
      */
     public void withTimezone(ZoneId zoneId) {
-        this.clockSkew = Duration.between(
-                ZonedDateTime.now(zoneId).toLocalDateTime(),
-                ZonedDateTime.now(ZoneId.systemDefault()).toLocalDateTime()).getSeconds();
+        Objects.requireNonNull(zoneId, "zoneId cannot be null");
+        long offsetDiff = Math.abs(Duration.between(
+                java.time.ZonedDateTime.now(zoneId).toLocalDateTime(),
+                java.time.ZonedDateTime.now(ZoneId.systemDefault()).toLocalDateTime()).getSeconds());
+        withClockSkewSeconds(offsetDiff);
     }
 
     /**
-     * Sets the timezone and calculates the clock skew in seconds.
-     * This method allows for a leeway in the token's expiration time to account for
-     * clock differences between machines.
+     * Sets clock skew from the wall-clock offset between {@code timezone} and the system timezone.
+     * Prefer {@link #withClockSkew(Duration)} or {@code jwt.clock.skew.seconds} for normal NTP drift.
      *
      * @param timezone The timezone string
      */

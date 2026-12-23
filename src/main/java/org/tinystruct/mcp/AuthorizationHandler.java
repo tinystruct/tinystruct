@@ -4,6 +4,8 @@ import org.tinystruct.http.Header;
 import org.tinystruct.http.Request;
 import org.tinystruct.http.security.TokenGuard;
 
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.UUID;
 
 /**
@@ -32,10 +34,11 @@ public class AuthorizationHandler {
     public String validateAuthHeader(Request request) throws SecurityException {
         if (this.authToken != null && !this.authToken.isEmpty()) {
             // Check if the request has an Authorization header
-            if (!request.headers().contains(Header.AUTHORIZATION)) {
+            if (request == null || request.headers() == null || !request.headers().contains(Header.AUTHORIZATION)) {
                 throw new SecurityException("Authorization header is missing");
             }
-            String auth = request.headers().get(Header.AUTHORIZATION).toString();
+            Object rawHeader = request.headers().get(Header.AUTHORIZATION);
+            String auth = rawHeader != null ? rawHeader.toString() : null;
             if (this.tokenGuard != null) {
                 // Validate only the credential part: tolerate an optional "Bearer " scheme prefix,
                 // since the raw header legitimately contains a space.
@@ -56,13 +59,18 @@ public class AuthorizationHandler {
     }
 
     /**
-     * Validates a token against the configured auth token
+     * Validates a token against the configured auth token in constant time.
      *
      * @param token Token to validate
      * @return true if token is valid, false otherwise
      */
     public boolean authenticate(String token) {
-        return authToken.equals(token);
+        if (this.authToken == null || token == null) {
+            return false;
+        }
+        return MessageDigest.isEqual(
+                this.authToken.getBytes(StandardCharsets.UTF_8),
+                token.getBytes(StandardCharsets.UTF_8));
     }
 
     /**

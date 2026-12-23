@@ -74,24 +74,25 @@ public class MultipartData {
             String filename = parseForAttribute("filename", disposition);
             String contentType = null;
 
+            String line;
             if (filename != null) {
-                filename = new File(filename).getName();
-                int colonIndex = filename.indexOf(":");
-                int slashIndex = filename.lastIndexOf("\\");
-                if (colonIndex > -1 && slashIndex > -1) {
-                    filename = filename.substring(slashIndex + 1);
-                }
-
                 String contentTypeLine = readLine();
                 if (contentTypeLine != null && contentTypeLine.startsWith("Content-Type: ")) {
                     contentType = contentTypeLine.substring(14).trim();
                 }
-            }
+                filename = sanitizeFilename(filename);
 
-            // Skip until data starts (empty line)
-            String line;
-            while ((line = readLine()) != null && !line.trim().isEmpty()) {
-                // skip headers if any
+                // Skip remaining part headers until the empty separator line (unless contentTypeLine already consumed it)
+                if (contentTypeLine != null && !contentTypeLine.trim().isEmpty()) {
+                    while ((line = readLine()) != null && !line.trim().isEmpty()) {
+                        // skip headers if any
+                    }
+                }
+            } else {
+                // Skip until data starts (empty line)
+                while ((line = readLine()) != null && !line.trim().isEmpty()) {
+                    // skip headers if any
+                }
             }
 
             java.io.ByteArrayOutputStream dataStream = new java.io.ByteArrayOutputStream();
@@ -125,14 +126,65 @@ public class MultipartData {
     }
 
     private static String parseForAttribute(String attribute, String parseString) {
-        int nameIndex = parseString.indexOf(attribute + "=\"");
-        if (nameIndex != -1) {
-            int endQuoteIndex = parseString.indexOf("\"", nameIndex + attribute.length() + 3);
-            if (endQuoteIndex != -1) {
-                return parseString.substring(nameIndex + attribute.length() + 2, endQuoteIndex);
+        String needle = attribute + "=\"";
+        int searchFrom = 0;
+        while (searchFrom <= parseString.length() - needle.length()) {
+            int nameIndex = parseString.indexOf(needle, searchFrom);
+            if (nameIndex == -1) {
+                return null;
             }
+            if (nameIndex == 0) {
+                int valueStart = nameIndex + needle.length();
+                int endQuoteIndex = parseString.indexOf('"', valueStart);
+                return endQuoteIndex != -1 ? parseString.substring(valueStart, endQuoteIndex) : null;
+            }
+            char prev = parseString.charAt(nameIndex - 1);
+            if (prev == ';' || Character.isWhitespace(prev)) {
+                int valueStart = nameIndex + needle.length();
+                int endQuoteIndex = parseString.indexOf('"', valueStart);
+                return endQuoteIndex != -1 ? parseString.substring(valueStart, endQuoteIndex) : null;
+            }
+            searchFrom = nameIndex + 1;
         }
         return null;
+    }
+
+    /**
+     * Extracts a safe basename from an untrusted multipart {@code filename} attribute,
+     * stripping both Unix ({@code /}) and Windows ({@code \}) path prefixes, control
+     * characters, and rejecting empty, {@code .}, or {@code ..} names.
+     */
+    static String sanitizeFilename(String rawFilename) {
+        if (rawFilename == null) {
+            return null;
+        }
+        int lastSlash = Math.max(rawFilename.lastIndexOf('/'), rawFilename.lastIndexOf('\\'));
+        String candidate = lastSlash >= 0 ? rawFilename.substring(lastSlash + 1) : rawFilename;
+        // Also strip drive prefix on Windows-style "C:evil.txt" without slashes
+        int colonIdx = candidate.lastIndexOf(':');
+        if (colonIdx >= 0) {
+            candidate = candidate.substring(colonIdx + 1);
+        }
+
+        StringBuilder cleaned = new StringBuilder(candidate.length());
+        for (int i = 0; i < candidate.length(); i++) {
+            char c = candidate.charAt(i);
+            if (c >= 0x20 && c != 0x7F) {
+                cleaned.append(c);
+            }
+        }
+        String result = cleaned.toString().trim();
+        // Strip trailing dots/spaces (Windows ADS / device-name hazard)
+        while (result.endsWith(".") || result.endsWith(" ")) {
+            if (".".equals(result) || "..".equals(result)) {
+                return null;
+            }
+            result = result.substring(0, result.length() - 1);
+        }
+        if (result.isEmpty() || "..".equals(result)) {
+            return null;
+        }
+        return result;
     }
 
     protected String readLine() throws ApplicationException {

@@ -26,16 +26,11 @@ class BuildersTest {
     }
 
     @Test
-    void testToStringUsesOverriddenToStringOfSubclassElements() {
+    void testToStringWritesNullElementsAsNull() {
         builders.add(new Builder().put("id", 1));
-        builders.add(new Builder() {
-            @Override
-            public String toString() {
-                return "\"custom\"";
-            }
-        });
+        builders.add(null);
 
-        assertEquals("[{\"id\":1},\"custom\"]", builders.toString());
+        assertEquals("[{\"id\":1},null]", builders.toString());
     }
 
     @Test

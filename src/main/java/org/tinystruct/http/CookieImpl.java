@@ -44,7 +44,12 @@ public class CookieImpl implements Cookie {
     private boolean wrap;
     private String domain;
     private String path;
-    private long maxAge;
+    /**
+     * -1 (no Max-Age, a browser-session cookie) unless set, as in the Servlet API. It used to be
+     * 0, which means "delete": a cookie parsed from a request and written back, for example by
+     * Reforward, then made the browser drop it, so the user lost their session after a redirect.
+     */
+    private long maxAge = -1;
     private boolean secure;
 
     public CookieImpl(String name) {

@@ -5,7 +5,9 @@ import org.tinystruct.ApplicationRuntimeException;
 
 import java.util.Objects;
 import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -30,12 +32,54 @@ import java.util.logging.Logger;
  * @author James Zhou
  */
 public class DistributedLock implements Lock {
+    /**
+     * Per-lockId fair in-process gates shared across all {@link DistributedLock} instances with
+     * the same ID. Without this, releasing a lock wakes every waiter via {@link Watcher} at once
+     * and lets the releasing thread immediately re-acquire it, so under contention unlucky threads
+     * can starve and time out. Entries are reference-counted atomically via
+     * {@link ConcurrentHashMap#compute} and removed as soon as no thread holds or waits on an ID.
+     * Reentrancy is tracked per instance: a second instance with the same ID does not inherit
+     * the hold, even on the same thread.
+     */
+    private static final ConcurrentHashMap<String, LocalLockEntry> LOCAL_LOCKS = new ConcurrentHashMap<>();
+
+    private static final class LocalLockEntry {
+        final ReentrantLock lock = new ReentrantLock(true);
+        int refs = 0; // guarded by LOCAL_LOCKS.compute(id, ...)
+    }
+
     private final String id;
     private final Watcher watcher;
     private volatile Thread owner;
     private volatile int holdCount = 0;
+    private LocalLockEntry localEntry;
 
     private static final Logger logger = Logger.getLogger(DistributedLock.class.getName());
+
+    private static LocalLockEntry retainLocalLock(String lockId) {
+        return LOCAL_LOCKS.compute(lockId, (k, existing) -> {
+            LocalLockEntry entry = existing != null ? existing : new LocalLockEntry();
+            entry.refs++;
+            return entry;
+        });
+    }
+
+    private static void releaseLocalLockRef(String lockId, LocalLockEntry entry) {
+        LOCAL_LOCKS.compute(lockId, (k, existing) -> {
+            if (existing != entry) {
+                return existing;
+            }
+            entry.refs--;
+            return entry.refs == 0 ? null : entry;
+        });
+    }
+
+    /**
+     * Package-private hook for tests verifying that per-ID fair gates are cleaned up when idle.
+     */
+    static int activeLocalLockCount() {
+        return LOCAL_LOCKS.size();
+    }
 
     /**
      * Constructor to create a new DistributedLock instance with a random UUID as
@@ -78,12 +122,22 @@ public class DistributedLock implements Lock {
             return;
         }
 
+        LocalLockEntry entry = retainLocalLock(this.id);
+        entry.lock.lock();
+        boolean acquired = false;
         try {
-            while (!tryLock(1, TimeUnit.SECONDS)) {
+            while (!acquireDistributedLock(1, TimeUnit.SECONDS)) {
                 logger.log(Level.FINE, "Waiting for lock to be released...");
             }
+            this.localEntry = entry;
+            acquired = true;
         } catch (ApplicationException e) {
             throw new ApplicationRuntimeException("Failed to acquire lock", e);
+        } finally {
+            if (!acquired) {
+                entry.lock.unlock();
+                releaseLocalLockRef(this.id, entry);
+            }
         }
     }
 
@@ -113,6 +167,54 @@ public class DistributedLock implements Lock {
     @Override
     public boolean tryLock(long timeout, TimeUnit unit) throws ApplicationException {
         Thread current = Thread.currentThread();
+        // Check for reentrant lock
+        if (current == owner) {
+            holdCount++;
+            return true;
+        }
+
+        long deadline = timeout > 0 ? System.nanoTime() + unit.toNanos(timeout) : 0L;
+        LocalLockEntry entry = retainLocalLock(this.id);
+        boolean gateAcquired = false;
+        boolean distributedAcquired = false;
+        try {
+            // Timed tryLock(0, NANOSECONDS) honors the fair queue order, unlike no-arg tryLock().
+            gateAcquired = timeout <= 0
+                    ? entry.lock.tryLock(0L, TimeUnit.NANOSECONDS)
+                    : entry.lock.tryLock(timeout, unit);
+            if (!gateAcquired) {
+                return false;
+            }
+
+            if (timeout <= 0) {
+                distributedAcquired = acquireDistributedLock(0L, TimeUnit.NANOSECONDS);
+            } else {
+                long remaining = deadline - System.nanoTime();
+                distributedAcquired = remaining > 0
+                        ? acquireDistributedLock(remaining, TimeUnit.NANOSECONDS)
+                        : acquireDistributedLock(0L, TimeUnit.NANOSECONDS);
+            }
+
+            if (distributedAcquired) {
+                this.localEntry = entry;
+            }
+            return distributedAcquired;
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            logger.severe("Error while waiting for lock: " + e.getMessage());
+            throw new ApplicationException(e.getMessage(), e);
+        } finally {
+            if (!distributedAcquired) {
+                if (gateAcquired) {
+                    entry.lock.unlock();
+                }
+                releaseLocalLockRef(this.id, entry);
+            }
+        }
+    }
+
+    private boolean acquireDistributedLock(long timeout, TimeUnit unit) throws ApplicationException {
+        Thread current = Thread.currentThread();
         long deadline = timeout > 0 ? System.nanoTime() + unit.toNanos(timeout) : 0;
 
         while (true) {
@@ -140,7 +242,7 @@ public class DistributedLock implements Lock {
                 }
             }
 
-            // Lock is held by another thread - wait outside the synchronized block
+            // Lock is held by another thread or process - wait outside the synchronized block
             if (timeout <= 0) {
                 return false;
             }
@@ -169,23 +271,33 @@ public class DistributedLock implements Lock {
     @Override
     public void unlock() {
         Thread current = Thread.currentThread();
-        synchronized (this.id.intern()) {
-            if (owner == null)
-                return;
-            if (current != owner) {
-                throw new IllegalMonitorStateException(
-                        "Thread " + current.getName() +
-                                " attempting to unlock while not holding the lock");
-            }
-
-            if (--holdCount == 0) {
-                try {
-                    watcher.unregister(this);
-                    owner = null;
-                } catch (ApplicationException e) {
-                    logger.severe("Error while unlocking: " + e);
-                    throw new ApplicationRuntimeException(e.getMessage(), e.getCause());
+        LocalLockEntry entryToRelease = null;
+        try {
+            synchronized (this.id.intern()) {
+                if (owner == null)
+                    return;
+                if (current != owner) {
+                    throw new IllegalMonitorStateException(
+                            "Thread " + current.getName() +
+                                    " attempting to unlock while not holding the lock");
                 }
+
+                if (--holdCount == 0) {
+                    entryToRelease = this.localEntry;
+                    this.localEntry = null;
+                    owner = null;
+                    try {
+                        watcher.unregister(this);
+                    } catch (ApplicationException e) {
+                        logger.severe("Error while unlocking: " + e);
+                        throw new ApplicationRuntimeException(e.getMessage(), e.getCause());
+                    }
+                }
+            }
+        } finally {
+            if (entryToRelease != null) {
+                entryToRelease.lock.unlock();
+                releaseLocalLockRef(this.id, entryToRelease);
             }
         }
     }

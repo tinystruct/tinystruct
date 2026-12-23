@@ -22,6 +22,7 @@ import org.xml.sax.InputSource;
 import org.xml.sax.SAXException;
 
 import java.io.IOException;
+import java.io.StringReader;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -45,41 +46,35 @@ public class XHTMLEntityResolver implements EntityResolver {
     }
 
     /**
-     * Converts a public DTD into a local one
-     *
-     * @param publicId Unused but required by EntityResolver interface
-     * @param systemId The DTD that is being requested
-     * @return The InputSource for the DTD
-     * @throws org.xml.sax.SAXException If anything goes wrong
+     * Converts a known XHTML public DTD into a local classpath InputSource; returns an
+     * empty InputSource (never {@code null}) for unrecognized entities to prevent XXE/SSRF.
      */
     @Override
-	public InputSource resolveEntity(String publicId, String systemId)
+    public InputSource resolveEntity(String publicId, String systemId)
             throws SAXException {
 
-        if (mapping.containsKey(publicId))
+        if (publicId != null && mapping.containsKey(publicId)) {
             try {
-                return this.getInputSource(mapping.get(publicId));
-            } catch (ApplicationException e) {
-                System.out.println(e.getMessage());
+                InputSource resolved = this.getInputSource(mapping.get(publicId));
+                if (resolved != null) {
+                    return resolved;
+                }
+            } catch (ApplicationException ignored) {
+                // Fall back to empty InputSource below
             }
+        }
 
-        return null;
+        return new InputSource(new StringReader(""));
     }
 
     private InputSource getInputSource(String path) throws ApplicationException {
-
-        InputSource source = null;
-        if (path != null) {
+        if (path != null && !path.startsWith("http://") && !path.startsWith("https://")) {
             try {
-                if (path.startsWith("http://")) {
-                    source = new InputSource(Resources.getUrlAsStream(path));
-                } else
-                    source = new InputSource(Resources
-                            .getResourceAsStream(path));
+                return new InputSource(Resources.getResourceAsStream(path));
             } catch (IOException e) {
                 throw new ApplicationException(e.getMessage(), e);
             }
         }
-        return source;
+        return null;
     }
 }

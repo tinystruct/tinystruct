@@ -18,6 +18,7 @@ package org.tinystruct.data.repository;
 import org.tinystruct.ApplicationException;
 import org.tinystruct.data.DatabaseOperator;
 import org.tinystruct.data.component.*;
+import org.tinystruct.data.tools.SQLIdentifier;
 
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -43,7 +44,7 @@ public class MySQLServer extends AbstractDataRepository {
      */
     @Override
     public boolean append(Field ready_fields, String table) throws ApplicationException {
-
+        SQLIdentifier.requireTable(table);
         int i = 0, cols = ready_fields.size();
         String[] columns = new String[cols];
         FieldInfo[] fields = new FieldInfo[cols];
@@ -54,7 +55,7 @@ public class MySQLServer extends AbstractDataRepository {
         while (keys.hasMoreElements()) {
             key = keys.nextElement();
             if (!ready_fields.get(key).autoIncrement()) {
-                columns[i] = ready_fields.get(key).getColumnName();
+                columns[i] = SQLIdentifier.requireName(ready_fields.get(key).getColumnName());
                 fields[i] = ready_fields.get(key);
 
                 if (expressions.length() == 0)
@@ -96,6 +97,7 @@ public class MySQLServer extends AbstractDataRepository {
      */
     @Override
     public Object appendAndGetId(Field ready_fields, String table) throws ApplicationException {
+        SQLIdentifier.requireTable(table);
         int i = 0, cols = ready_fields.size();
         FieldInfo[] fields = new FieldInfo[cols];
 
@@ -113,10 +115,11 @@ public class MySQLServer extends AbstractDataRepository {
                     Id = currentField.value();
                 }
 
+                String colName = SQLIdentifier.requireName(currentField.getColumnName());
                 if (expressions.length() == 0)
-                    expressions.append("`").append(currentField.getColumnName()).append("`");
+                    expressions.append("`").append(colName).append("`");
                 else
-                    expressions.append(COMMA).append("`").append(currentField.getColumnName()).append("`");
+                    expressions.append(COMMA).append("`").append(colName).append("`");
 
                 if (values.length() == 0)
                     values.append('?');
@@ -155,6 +158,7 @@ public class MySQLServer extends AbstractDataRepository {
      */
     @Override
     public boolean update(Field ready_fields, String table) throws ApplicationException {
+        SQLIdentifier.requireTable(table);
         String key, id = "id";
         Object Id = null;
         StringBuilder expressions = new StringBuilder();
@@ -167,11 +171,11 @@ public class MySQLServer extends AbstractDataRepository {
             key = keys.nextElement();
             if (key.equalsIgnoreCase("Id")) {
                 Id = ready_fields.get(key).value();
-                id = ready_fields.get(key).getColumnName();
+                id = SQLIdentifier.requireName(ready_fields.get(key).getColumnName());
                 continue;
             }
 
-            columns[i] = ready_fields.get(key).getColumnName();
+            columns[i] = SQLIdentifier.requireName(ready_fields.get(key).getColumnName());
             values[i] = ready_fields.get(key);
 
             if (expressions.length() == 0)
@@ -182,7 +186,7 @@ public class MySQLServer extends AbstractDataRepository {
             i++;
         }
 
-        String SQL = "UPDATE " + table + " SET " + expressions + " WHERE " + id + "=?";
+        String SQL = "UPDATE " + table + " SET " + expressions + " WHERE `" + id + "`=?";
         try (DatabaseOperator operator = new DatabaseOperator()) {
             PreparedStatement ps = operator.preparedStatement(SQL, new Object[] {});
             setParameters(ps, values);

@@ -1,6 +1,7 @@
 package org.tinystruct.http;
 
 import org.tinystruct.data.component.Builder;
+import org.tinystruct.system.Settings;
 
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -13,7 +14,10 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.SynchronousQueue;
+import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -33,13 +37,19 @@ public class SSEPushManager {
      * and a WARNING is logged by the watchdog. Default: 60 seconds.
      */
     public static final int STALE_THRESHOLD_SEC = 60;
+    public static final String MAX_CLIENTS_PROPERTY = "tinystruct.sse.max.clients";
+    public static final String MAX_CLIENTS_SETTING = "sse.max.clients";
+    static final int DEFAULT_MAX_CLIENTS = 1_000;
 
     // Map of sessionId -> client (Response for Netty, SSEClient for Servlet)
     private final ConcurrentHashMap<String, Object> clients = new ConcurrentHashMap<>();
     // Epoch-ms registration time per sessionId
     private final ConcurrentHashMap<String, Long> registrationTimes = new ConcurrentHashMap<>();
-    // Executor for running SSEClient threads (Servlet/Tomcat only)
+    // Bounded executor for running SSEClient threads (Servlet/Tomcat/JDK HttpServer only)
     private final ExecutorService executor;
+    private volatile int maxClients;
+    /** Serializes the capacity check with the insertion in {@link #register}. */
+    private final Object registrationLock = new Object();
     // Watchdog scheduler that logs stale connections
     private final ScheduledExecutorService watchdog;
     // Indicates if the manager is shutting down
@@ -63,12 +73,19 @@ public class SSEPushManager {
      */
     protected SSEPushManager() {
         this.isNetty = isNettyEnvironment();
-        this.executor = isNetty ? null : Executors.newCachedThreadPool(r -> {
-            // Daemon threads so open SSE streams never keep the JVM alive.
-            Thread t = new Thread(r, "sse-client");
-            t.setDaemon(true);
-            return t;
-        });
+        this.maxClients = resolveConfiguredMaxClients();
+        this.executor = isNetty ? null : new ThreadPoolExecutor(
+                0,
+                this.maxClients,
+                60L,
+                TimeUnit.SECONDS,
+                new SynchronousQueue<>(),
+                r -> {
+                    // Daemon threads so open SSE streams never keep the JVM alive.
+                    Thread t = new Thread(r, "sse-client");
+                    t.setDaemon(true);
+                    return t;
+                });
         // Start watchdog: check every 30 s for stale connections
         this.watchdog = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "sse-watchdog");
@@ -78,6 +95,56 @@ public class SSEPushManager {
         this.watchdog.scheduleAtFixedRate(this::checkStaleConnections, 30, 30, TimeUnit.SECONDS);
         INSTANCES.add(this);
         logger.info("SSEPushManager initialized");
+    }
+
+    private static int resolveConfiguredMaxClients() {
+        String configured = new Settings().get(MAX_CLIENTS_SETTING);
+        if (configured != null && !configured.trim().isEmpty()) {
+            try {
+                int parsed = Integer.parseInt(configured.trim());
+                if (parsed > 0) {
+                    return parsed;
+                }
+            } catch (NumberFormatException ignored) {
+                logger.warning("Ignoring invalid " + MAX_CLIENTS_SETTING + "=" + configured);
+            }
+        }
+        return Math.max(1, Integer.getInteger(MAX_CLIENTS_PROPERTY, DEFAULT_MAX_CLIENTS));
+    }
+
+    public int getMaxClients() {
+        return maxClients;
+    }
+
+    void setMaxClients(int maxClients) {
+        int bounded = Math.max(1, maxClients);
+        this.maxClients = bounded;
+        if (this.executor instanceof ThreadPoolExecutor) {
+            ((ThreadPoolExecutor) this.executor).setMaximumPoolSize(bounded);
+        }
+    }
+
+    private boolean hasCapacityForNewClient(String finalSessionId) {
+        if (clients.containsKey(finalSessionId) || clients.size() < maxClients) {
+            return true;
+        }
+        // Reclaim inactive entries before rejecting
+        if (!isNetty) {
+            List<String> inactive = new ArrayList<>();
+            clients.forEach((k, v) -> {
+                if (v instanceof SSEClient && !((SSEClient) v).isActive()) {
+                    inactive.add(k);
+                }
+            });
+            for (String k : inactive) {
+                dropClient(k, null);
+            }
+        }
+        if (clients.size() >= maxClients) {
+            logger.warning("SSEPushManager client limit reached (" + maxClients + "); rejecting new SSE client.");
+            return false;
+        }
+        return true;
     }
 
     /**
@@ -197,6 +264,35 @@ public class SSEPushManager {
         }
 
         final String finalSessionId = identifier.get() + sessionId;
+        // The capacity check and the insertion happen under one lock; checked separately, concurrent
+        // registrations could all see room and push the count past maxClients.
+        synchronized (registrationLock) {
+            if (!hasCapacityForNewClient(finalSessionId)) {
+                return null;
+            }
+            return registerWithinCapacity(finalSessionId, out, messageQueue);
+        }
+    }
+
+    /**
+     * Whether a client for {@code sessionId} could be registered now: one is already registered
+     * for it, or the {@link #getMaxClients() limit} leaves room. Servers call this before sending
+     * the SSE response headers, so a full manager can answer 503 instead of opening a stream that
+     * {@link #register} would then refuse. {@code register} still checks again.
+     *
+     * @param sessionId the session identifier that would be passed to {@link #register}
+     * @return {@code true} if registration would not be refused for lack of capacity
+     */
+    public boolean canRegister(String sessionId) {
+        if (isShutdown.get()) {
+            return false;
+        }
+        synchronized (registrationLock) {
+            return hasCapacityForNewClient(identifier.get() + sessionId);
+        }
+    }
+
+    private Object registerWithinCapacity(String finalSessionId, Response out, BlockingQueue<Builder> messageQueue) {
         if (isNetty) {
             // Netty: just store the response directly if not present
             if (clients.putIfAbsent(finalSessionId, out) == null) {
@@ -213,11 +309,17 @@ public class SSEPushManager {
                     // keep existing active client
                     return existing;
                 }
-                isNew.set(true);
                 SSEClient c = (messageQueue != null) ? new SSEClient(out, messageQueue) : new SSEClient(out);
                 // When the stream ends for any reason, deregister exactly this client.
                 c.setOnTerminate(() -> dropClient(finalSessionId, c));
-                executor.submit(c);
+                try {
+                    executor.submit(c);
+                } catch (RejectedExecutionException rex) {
+                    c.close();
+                    logger.warning("SSEPushManager thread pool full; rejecting SSE client: " + finalSessionId);
+                    return null;
+                }
+                isNew.set(true);
                 return c;
             });
 

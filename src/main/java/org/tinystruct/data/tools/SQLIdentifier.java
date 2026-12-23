@@ -72,6 +72,20 @@ public final class SQLIdentifier {
     }
 
     /**
+     * Requires a simple Java class identifier (no package separators, dots, or path traversal).
+     *
+     * @param className the candidate simple class name
+     * @return the validated simple class name
+     * @throws IllegalArgumentException if it is not a valid simple Java identifier
+     */
+    public static String requireJavaClassName(String className) {
+        if (className == null || !className.matches("[A-Za-z_][A-Za-z0-9_]*")) {
+            throw new IllegalArgumentException("Invalid Java class identifier: " + className);
+        }
+        return className;
+    }
+
+    /**
      * Requires a table reference: {@code table} or {@code schema.table}, where each part may be
      * quoted for the dialect.
      *

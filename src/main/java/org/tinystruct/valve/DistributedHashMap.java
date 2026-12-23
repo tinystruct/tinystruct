@@ -3,11 +3,15 @@ package org.tinystruct.valve;
 import java.io.*;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayDeque;
 import java.util.LinkedList;
 import java.util.Map;
 import java.util.PriorityQueue;
 import java.util.Queue;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.LinkedBlockingDeque;
@@ -28,20 +32,19 @@ public class DistributedHashMap<T> extends ConcurrentHashMap<String, Queue<T>> i
 
     private static final int HEADER_SIZE = 8; // 4 bytes for entry count, 4 bytes for version
     private static final int VERSION = 1;
+    private static final int MAX_ENTRIES = 1_000_000;
+    private static final int MAX_ENTRY_BYTES = 50 * 1024 * 1024; // 50 MB per serialized entry
 
     /**
-     * Allow-list of classes that may be reconstituted from the on-disk data
-     * file via {@link ObjectInputStream}. This closes off native Java
-     * deserialization gadget-chain attacks (CWE-502): without a filter,
-     * {@code readObject()} will instantiate *any* class named in the byte
-     * stream, which is the same class of vulnerability that made libraries
-     * like unsafe autoType feature dangerous. Only the queue
-     * implementations this class is documented to store are permitted; any
-     * other class encountered during deserialization causes the stream to
-     * be rejected before an instance is ever constructed.
+     * Allow-list and resource bounds for classes reconstituted from the on-disk data
+     * file via {@link ObjectInputStream} (mitigating CWE-502 & CWE-770).
      */
     private static final ObjectInputFilter ALLOWED_CLASSES_FILTER = ObjectInputFilter.Config.createFilter(
             String.join(";",
+                    "maxdepth=16",
+                    "maxrefs=100000",
+                    "maxarray=100000",
+                    "maxbytes=" + MAX_ENTRY_BYTES,
                     ArrayDeque.class.getName(),
                     LinkedList.class.getName(),
                     PriorityQueue.class.getName(),
@@ -66,7 +69,7 @@ public class DistributedHashMap<T> extends ConcurrentHashMap<String, Queue<T>> i
     private static final String DEFAULT_DATA_FILE = ".distributed-hash-map.data";
 
     private RandomAccessFile data;
-    private FileChannel channel;
+    private volatile FileChannel channel;
     private final DistributedLock lock;
     // How long a single operation waits to acquire the lock before failing, in milliseconds.
     private final long lockTimeoutMs;
@@ -103,22 +106,49 @@ public class DistributedHashMap<T> extends ConcurrentHashMap<String, Queue<T>> i
             throw new IllegalArgumentException("lockTimeoutMs must be positive: " + lockTimeoutMs);
         }
         this.lockTimeoutMs = lockTimeoutMs;
-        this.lock = new DistributedLock();
         this.dataFilePath = dataFilePath;
+        this.lock = new DistributedLock(deriveLockId(dataFilePath));
         this.data = new RandomAccessFile(this.dataFilePath, "rw");
         this.channel = this.data.getChannel();
 
-        // Initialize or load existing data
-        if (this.data.length() == 0) {
-            initializeNewFile();
-        } else {
-            try {
-                lock.lock();
+        // Initialize or load existing data under the shared file lock so concurrent constructors
+        // pointing at the same dataFilePath never race on empty-file initialization. Close the
+        // RandomAccessFile handle if initialization fails so callers (especially on Windows)
+        // are never left with a leaked open file descriptor.
+        boolean initialized = false;
+        boolean locked = false;
+        try {
+            locked = acquireLock();
+            if (this.channel.size() == 0) {
+                initializeNewFile();
+            } else {
                 reloadFromDisk();
+            }
+            initialized = true;
+        } finally {
+            try {
+                if (locked) {
+                    lock.unlock();
+                }
             } finally {
-                lock.unlock();
+                if (!initialized) {
+                    try {
+                        this.data.close();
+                    } catch (IOException ignored) {
+                    }
+                }
             }
         }
+    }
+
+    static String deriveLockId(String dataFilePath) throws IOException {
+        File f = new File(dataFilePath);
+        String canonical = f.getCanonicalPath();
+        return UUID.nameUUIDFromBytes(canonical.getBytes(StandardCharsets.UTF_8)).toString();
+    }
+
+    String lockId() {
+        return this.lock.id();
     }
 
     private void initializeNewFile() throws IOException {
@@ -132,58 +162,99 @@ public class DistributedHashMap<T> extends ConcurrentHashMap<String, Queue<T>> i
     }
 
     /**
-     * Discards the in-memory contents and repopulates them from the current contents of the
-     * backing file. Must be called while holding {@link #lock}.
+     * Replaces the in-memory contents with the current contents of the backing file. Must be
+     * called while holding {@link #lock}.
+     * <p>
+     * {@link #get(Object)} reads without the lock, so the file is read into a separate map first
+     * and then merged in: keys still in the file never disappear from memory, even for a moment.
+     * Clearing first let a concurrent {@code get} see {@code null} for a key that was never removed.
      */
     @SuppressWarnings("unchecked")
     private void reloadFromDisk() throws IOException {
-        super.clear();
+        Map<String, Queue<T>> loaded = new java.util.HashMap<>();
+
+        long fileSize = channel.size();
+        if (fileSize < HEADER_SIZE) {
+            throw new IOException("Corrupted data file: truncated header (" + fileSize + " bytes)");
+        }
 
         ByteBuffer header = ByteBuffer.allocate(HEADER_SIZE);
-        channel.read(header, 0);
+        readFully(channel, header, 0);
         header.flip();
 
-        this.size = header.getInt();
+        int entryCount = header.getInt();
         int version = header.getInt();
 
         if (version != VERSION) {
-            throw new IOException("Incompatible data file version");
+            throw new IOException("Incompatible data file version: " + version);
         }
+        if (entryCount < 0 || entryCount > MAX_ENTRIES) {
+            throw new IOException("Corrupted data file: invalid entry count " + entryCount);
+        }
+        this.size = entryCount;
 
-        // Read all entries
+        // Read all entries with strict bounds checks prior to allocation
         long position = HEADER_SIZE;
-        for (int i = 0; i < size; i++) {
+        for (int i = 0; i < entryCount; i++) {
+            if (position + 8L > fileSize) {
+                throw new IOException("Corrupted data file: entry header exceeds file size at offset " + position);
+            }
             ByteBuffer entryHeader = ByteBuffer.allocate(8); // key length + value length
-            channel.read(entryHeader, position);
+            readFully(channel, entryHeader, position);
             entryHeader.flip();
 
             int keyLength = entryHeader.getInt();
             int valueLength = entryHeader.getInt();
+            if (keyLength < 0 || valueLength < 0
+                    || keyLength > MAX_ENTRY_BYTES || valueLength > MAX_ENTRY_BYTES
+                    || position + 8L + keyLength + valueLength > fileSize) {
+                throw new IOException("Corrupted data file: invalid entry lengths at offset " + position);
+            }
 
             ByteBuffer keyBuffer = ByteBuffer.allocate(keyLength);
-            channel.read(keyBuffer, position + 8);
-            String key = new String(keyBuffer.array());
+            readFully(channel, keyBuffer, position + 8L);
+            String key = new String(keyBuffer.array(), StandardCharsets.UTF_8);
 
             ByteBuffer valueBuffer = ByteBuffer.allocate(valueLength);
-            channel.read(valueBuffer, position + 8 + keyLength);
+            readFully(channel, valueBuffer, position + 8L + keyLength);
 
             try (ObjectInputStream ois = new ObjectInputStream(new ByteArrayInputStream(valueBuffer.array()))) {
-                // Reject any class not on the allow-list before it can be
-                // instantiated, preventing gadget-chain deserialization attacks
-                // against this locally-stored data file.
                 ois.setObjectInputFilter(ALLOWED_CLASSES_FILTER);
                 Queue<T> value = (Queue<T>) ois.readObject();
-                super.put(key, value);
+                loaded.put(key, value);
             } catch (ClassNotFoundException e) {
                 logger.log(Level.SEVERE, "Failed to deserialize value", e);
             } catch (InvalidClassException e) {
                 logger.log(Level.SEVERE, "Rejected disallowed class while deserializing value from " + dataFilePath, e);
             }
 
-            position += 8 + keyLength + valueLength;
+            position += 8L + keyLength + valueLength;
         }
 
-        this.lastSyncedFileLength = channel.size();
+        super.putAll(loaded);
+        for (String key : super.keySet()) {
+            if (!loaded.containsKey(key)) {
+                super.remove(key);
+            }
+        }
+
+        this.lastSyncedFileLength = fileSize;
+    }
+
+    private static void readFully(FileChannel ch, ByteBuffer buf, long pos) throws IOException {
+        while (buf.hasRemaining()) {
+            int n = ch.read(buf, pos);
+            if (n < 0) {
+                throw new EOFException("Unexpected end of data file at offset " + pos);
+            }
+            pos += n;
+        }
+    }
+
+    private static void writeFully(FileChannel ch, ByteBuffer buf, long pos) throws IOException {
+        while (buf.hasRemaining()) {
+            pos += ch.write(buf, pos);
+        }
     }
 
     @Override
@@ -207,7 +278,9 @@ public class DistributedHashMap<T> extends ConcurrentHashMap<String, Queue<T>> i
                 oos.writeObject(value);
             }
             byte[] serializedValue = baos.toByteArray();
-            byte[] keyBytes = key.getBytes();
+            // UTF-8, as reloadFromDisk and rewriteFile use: with the platform charset a key such as
+            // "café" came back as "caf\uFFFD" on Windows and was dropped from the map.
+            byte[] keyBytes = key.getBytes(StandardCharsets.UTF_8);
 
             // Append at the real end of the file rather than a position derived from a
             // possibly-stale in-memory entry count.
@@ -241,20 +314,13 @@ public class DistributedHashMap<T> extends ConcurrentHashMap<String, Queue<T>> i
 
     @Override
     public Queue<T> get(Object key) {
-        Queue<T> value = super.get(key);
-        if (value != null) {
-            return value;
-        }
-
-        // Local miss: check cheaply (file-size only) whether another instance has written
-        // data we don't know about yet before paying for a full reload.
         try {
             if (channel.size() == lastSyncedFileLength) {
-                return null;
+                return super.get(key);
             }
         } catch (IOException e) {
             logger.log(Level.WARNING, "Failed to inspect data file size", e);
-            return null;
+            return super.get(key);
         }
 
         boolean locked = acquireLock();
@@ -310,79 +376,76 @@ public class DistributedHashMap<T> extends ConcurrentHashMap<String, Queue<T>> i
     }
 
     private void rewriteFile() throws IOException {
-        // Create a temporary file
-        File tempFile = new File(dataFilePath + ".tmp");
-        try (RandomAccessFile tempRaf = new RandomAccessFile(tempFile, "rw");
-             FileChannel tempChannel = tempRaf.getChannel()) {
-            
-            // Write header
-            ByteBuffer header = ByteBuffer.allocate(HEADER_SIZE);
-            header.putInt(size - 1);
-            header.putInt(VERSION);
-            header.flip();
-            tempChannel.write(header, 0);
-            
-            // Write all remaining entries
-            long position = HEADER_SIZE;
-            for (Map.Entry<String, Queue<T>> entry : this.entrySet()) {
-                byte[] keyBytes = entry.getKey().getBytes();
-                ByteArrayOutputStream baos = new ByteArrayOutputStream();
-                ObjectOutputStream oos = new ObjectOutputStream(baos);
-                oos.writeObject(entry.getValue());
-                byte[] valueBytes = baos.toByteArray();
-                
-                ByteBuffer entryHeader = ByteBuffer.allocate(8);
-                entryHeader.putInt(keyBytes.length);
-                entryHeader.putInt(valueBytes.length);
-                entryHeader.flip();
-                tempChannel.write(entryHeader, position);
-                
-                tempChannel.write(ByteBuffer.wrap(keyBytes), position + 8);
-                tempChannel.write(ByteBuffer.wrap(valueBytes), position + 8 + keyBytes.length);
-                
-                position += 8 + keyBytes.length + valueBytes.length;
-            }
-        }
-        
-        // Close current file
-        this.data.close();
+        Path dataPath = new File(dataFilePath).toPath().toAbsolutePath().normalize();
+        Path parentDir = dataPath.getParent() != null ? dataPath.getParent() : Path.of(".").toAbsolutePath().normalize();
+        Path tempPath = Files.createTempFile(parentDir, ".dhm-", ".tmp");
+        try {
+            int entryCount;
+            long totalSize;
+            try (RandomAccessFile tempRaf = new RandomAccessFile(tempPath.toFile(), "rw");
+                 FileChannel tempChannel = tempRaf.getChannel()) {
 
-        // Replace old file with new file. File.renameTo() is unreliable on Windows when the
-        // destination was only just closed - antivirus/indexer scans can hold a transient
-        // handle on it, making the move fail spuriously rather than overwrite - so use the NIO
-        // move (which surfaces a real error instead of a bare boolean) and retry briefly.
-        File oldFile = new File(dataFilePath);
-        IOException moveFailure = null;
-        for (int attempt = 0; attempt < 5; attempt++) {
-            try {
-                java.nio.file.Files.move(tempFile.toPath(), oldFile.toPath(),
-                        java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-                moveFailure = null;
-                break;
-            } catch (IOException e) {
-                moveFailure = e;
-                try {
-                    Thread.sleep(20);
-                } catch (InterruptedException ie) {
-                    Thread.currentThread().interrupt();
-                    break;
+                int written = 0;
+                long position = HEADER_SIZE;
+                for (Map.Entry<String, Queue<T>> entry : this.entrySet()) {
+                    byte[] keyBytes = entry.getKey().getBytes(StandardCharsets.UTF_8);
+                    ByteArrayOutputStream baos = new ByteArrayOutputStream();
+                    try (ObjectOutputStream oos = new ObjectOutputStream(baos)) {
+                        oos.writeObject(entry.getValue());
+                    }
+                    byte[] valueBytes = baos.toByteArray();
+
+                    ByteBuffer entryHeader = ByteBuffer.allocate(8);
+                    entryHeader.putInt(keyBytes.length);
+                    entryHeader.putInt(valueBytes.length);
+                    entryHeader.flip();
+                    writeFully(tempChannel, entryHeader, position);
+                    writeFully(tempChannel, ByteBuffer.wrap(keyBytes), position + 8L);
+                    writeFully(tempChannel, ByteBuffer.wrap(valueBytes), position + 8L + keyBytes.length);
+
+                    position += 8L + keyBytes.length + valueBytes.length;
+                    written++;
                 }
+
+                ByteBuffer header = ByteBuffer.allocate(HEADER_SIZE);
+                header.putInt(written);
+                header.putInt(VERSION);
+                header.flip();
+                writeFully(tempChannel, header, 0);
+                entryCount = written;
+                totalSize = position;
+
+                // Copy compacted content back into the active channel and truncate in place while
+                // holding the lock. Keeping the same underlying file open ensures other instances
+                // sharing dataFilePath (on both Windows and POSIX) remain attached to the live file.
+                long copied = 0;
+                this.channel.position(0);
+                while (copied < totalSize) {
+                    long n = tempChannel.transferTo(copied, totalSize - copied, this.channel);
+                    if (n <= 0) {
+                        break;
+                    }
+                    copied += n;
+                }
+                if (copied < totalSize) {
+                    ByteBuffer copyBuf = ByteBuffer.allocate((int) Math.min(65536, totalSize - copied));
+                    while (copied < totalSize) {
+                        copyBuf.clear();
+                        int r = tempChannel.read(copyBuf, copied);
+                        if (r < 0) break;
+                        copyBuf.flip();
+                        writeFully(this.channel, copyBuf, copied);
+                        copied += r;
+                    }
+                }
+                this.channel.truncate(totalSize);
             }
+
+            size = entryCount;
+            this.lastSyncedFileLength = this.channel.size();
+        } finally {
+            Files.deleteIfExists(tempPath);
         }
-
-        // Reopen unconditionally - even on failure - so this instance is never left with a
-        // permanently-closed channel: on failure oldFile is untouched, so re-attaching to it
-        // just restores the pre-rewrite state instead of bricking every future operation.
-        this.data = new RandomAccessFile(dataFilePath, "rw");
-        this.channel = this.data.getChannel();
-
-        if (moveFailure != null) {
-            tempFile.delete();
-            throw new IOException("Failed to replace data file", moveFailure);
-        }
-
-        size--;
-        this.lastSyncedFileLength = channel.size();
     }
 
     @Override

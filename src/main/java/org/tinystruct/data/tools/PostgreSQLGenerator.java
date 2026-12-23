@@ -73,17 +73,23 @@ public class PostgreSQLGenerator implements Generator {
         String spliter = "";
         String lineSeparator = System.lineSeparator();
 
-        // Singularize className if it's plural
-        className = StringUtilities.singularize(className);
+        // Validate className and table/schema identifiers up front (mitigating CWE-22 & CWE-89)
+        SQLIdentifier.requireJavaClassName(className);
+        className = SQLIdentifier.requireJavaClassName(StringUtilities.singularize(className));
 
         // Allow a schema-qualified table name (e.g. "public.profiles") so tables
         // living outside the connection's default schema/search_path can be generated.
         String schema = null;
         String tableName = table;
+        if (table == null || table.isEmpty()) {
+            throw new IllegalArgumentException("Invalid SQL table name: " + table);
+        }
         int dot = table.indexOf('.');
         if (dot > 0 && dot < table.length() - 1) {
-            schema = table.substring(0, dot);
-            tableName = table.substring(dot + 1);
+            schema = SQLIdentifier.requireName(table.substring(0, dot));
+            tableName = SQLIdentifier.requireName(table.substring(dot + 1));
+        } else {
+            tableName = SQLIdentifier.requireName(table);
         }
 
         Element rootElement = new Element("mapping");
@@ -109,12 +115,15 @@ public class PostgreSQLGenerator implements Generator {
                 "  WHEN data_type IN ('interval', 'xml', 'inet', 'cidr', 'macaddr', 'macaddr8', 'bit varying', 'USER-DEFINED') THEN 'VARCHAR' " +
                 "  ELSE UPPER(data_type) " +
                 "END AS \"type\", " +
-                "CASE WHEN (column_default LIKE 'nextval%' OR is_identity = 'YES') THEN '1' ELSE '0' END AS \"increment\" " +
+                "CASE WHEN column_default LIKE ? THEN '1' WHEN is_identity = 'YES' THEN '1' ELSE '0' END AS \"increment\" " +
                 "FROM information_schema.columns " +
-                "WHERE table_name = '" + tableName + "' AND table_schema = " +
-                (schema != null ? "'" + schema + "'" : "current_schema()");
+                "WHERE table_name = ? AND table_schema = " +
+                (schema != null ? "?" : "current_schema()");
 
-        Table data = this.find(command);
+        Object[] queryParams = schema != null
+                ? new Object[]{"nextval%", tableName, schema}
+                : new Object[]{"nextval%", tableName};
+        Table data = this.find(command, queryParams);
         Iterator<Row> listRow = data.iterator();
         Row currentRow;
 
@@ -308,6 +317,10 @@ public class PostgreSQLGenerator implements Generator {
     }
 
     public Table find(String SQL) throws ApplicationException {
+        return find(SQL, new Object[]{});
+    }
+
+    public Table find(String SQL, Object[] parameters) throws ApplicationException {
         logger.info("find:" + SQL);
         Table table = new Table();
         Row row;
@@ -315,8 +328,8 @@ public class PostgreSQLGenerator implements Generator {
         Field fields;
 
         try (DatabaseOperator operator = new DatabaseOperator()) {
-            operator.disableSafeCheck();
-            ResultSet set = operator.query(SQL);
+            java.sql.PreparedStatement ps = operator.preparedStatement(SQL, parameters != null ? parameters : new Object[]{});
+            ResultSet set = operator.executeQuery(ps);
             int cols = set.getMetaData().getColumnCount();
             String[] fieldName = new String[cols];
             String[] fieldValue = new String[cols];

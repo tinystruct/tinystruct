@@ -26,7 +26,7 @@ import static org.tinystruct.data.component.Builder.*;
 /**
  * Optimized Builders class represents a collection of Builder objects with improved performance.
  */
-public class Builders extends ArrayList<Builder> implements Struct {
+public final class Builders extends ArrayList<Builder> implements Struct {
 
     private static final long serialVersionUID = -6787714840442861559L;
 
@@ -93,11 +93,10 @@ public class Builders extends ArrayList<Builder> implements Struct {
                 buffer.append(COMMA);
             }
             first = false;
-            if (builder.getClass() == Builder.class) {
-                builder.append(buffer);
+            if (builder == null) {
+                buffer.append(NULL_STRING);
             } else {
-                // Exact class check: subclasses overriding toString() keep their custom formatting.
-                buffer.append(builder.toString());
+                builder.append(buffer);
             }
         }
 
@@ -120,11 +119,10 @@ public class Builders extends ArrayList<Builder> implements Struct {
                 writer.writeByte(COMMA);
             }
             first = false;
-            if (builder.getClass() == Builder.class) {
-                builder.writeTo(writer);
+            if (builder == null) {
+                writer.writeNull();
             } else {
-                // Exact class check: subclasses overriding toString() keep their custom formatting.
-                writer.writeUtf8(builder.toString());
+                builder.writeTo(writer);
             }
         }
 
@@ -182,43 +180,69 @@ public class Builders extends ArrayList<Builder> implements Struct {
      * as object nesting within one top-level document.
      */
     void parse(String value, ParseContext ctx) throws ApplicationException {
-        try (ParseContext.Scope scope = ctx.enter()) {
-            if (value == null || value.isEmpty() || (value = value.trim()).isEmpty()) {
+        if (value == null || value.isEmpty() || (value = value.trim()).isEmpty()) {
+            try (ParseContext.Scope ignored = ctx.enter()) {
                 throw new ApplicationException("Invalid array format: missing closing bracket");
             }
+        }
 
-            if (value.charAt(0) == LEFT_BRACKETS) {
-                int end = findMatchingBracket(value, 0);
-                if (end == -1) {
-                    throw new ApplicationException("Invalid array format: missing closing bracket");
-                }
+        if (value.charAt(0) == LEFT_BRACKETS) {
+            parseArrayRange(value, 0, value.length(), ctx);
+            return;
+        }
 
-                if (end > 1) { // Array has content
-                    parseArrayContent(value, 1, end, ctx);
-                }
-            }
-
-            // Handle bare object sequences: {…},{…},{…} (no enclosing brackets)
+        // Handle bare object sequences: {…},{…},{…} (no enclosing brackets) in O(N) without tail substring copies
+        try (ParseContext.Scope ignored = ctx.enter()) {
             if (value.charAt(0) == LEFT_BRACE) {
                 int pos = 0;
                 int length = value.length();
                 while (pos < length) {
-                    // Skip whitespace and commas between objects
                     while (pos < length && (Character.isWhitespace(value.charAt(pos)) || value.charAt(pos) == COMMA)) {
                         pos++;
                     }
-                    if (pos >= length) {
+                    if (pos >= length || value.charAt(pos) != LEFT_BRACE) {
                         break;
                     }
-                    if (value.charAt(pos) != LEFT_BRACE) {
-                        break; // not an object, stop
-                    }
                     Builder builder = new Builder();
-                    builder.parse(value.substring(pos), ctx);
+                    pos = builder.parseObjectRange(value, pos, length, ctx, true);
                     this.add(builder);
-                    pos += builder.getClosedPosition();
                 }
             }
+        }
+    }
+
+    /**
+     * Single-pass, offset-based array parser that avoids pre-scanning matching brackets and
+     * avoids copying nested substrings at each recursion level.
+     */
+    int parseArrayRange(String content, int openBracketPos, int limit, ParseContext ctx) throws ApplicationException {
+        try (ParseContext.Scope ignored = ctx.enter()) {
+            if (openBracketPos >= limit || content.charAt(openBracketPos) != LEFT_BRACKETS) {
+                throw new ApplicationException("Invalid array format: missing opening bracket");
+            }
+            int pos = openBracketPos + 1;
+            while (pos < limit) {
+                while (pos < limit && Character.isWhitespace(content.charAt(pos))) {
+                    pos++;
+                }
+                if (pos >= limit) {
+                    break;
+                }
+                if (content.charAt(pos) == RIGHT_BRACKETS) {
+                    return pos + 1;
+                }
+
+                ElementParseResult result = parseElementAtPosition(content, pos, limit, ctx);
+                if (result.element != null) {
+                    this.add(result.element);
+                }
+                pos = result.nextPosition;
+
+                while (pos < limit && (Character.isWhitespace(content.charAt(pos)) || content.charAt(pos) == COMMA)) {
+                    pos++;
+                }
+            }
+            throw new ApplicationException("Invalid array format: missing closing bracket");
         }
     }
 
@@ -228,48 +252,14 @@ public class Builders extends ArrayList<Builder> implements Struct {
     }
 
     /**
-     * Optimized array content parsing with single-pass tokenization
-     */
-    private void parseArrayContent(String content, int start, int end, ParseContext ctx) throws ApplicationException {
-        if (start >= end) {
-            return;
-        }
-
-        int pos = start;
-
-        while (pos < end) {
-            // Skip whitespace
-            while (pos < end && Character.isWhitespace(content.charAt(pos))) {
-                pos++;
-            }
-
-            if (pos >= end) {
-                break;
-            }
-
-            ElementParseResult result = parseElementAtPosition(content, pos, end, ctx);
-            if (result.element != null) {
-                this.add(result.element);
-            }
-
-            pos = result.nextPosition;
-
-            // Skip comma and whitespace
-            while (pos < end && (Character.isWhitespace(content.charAt(pos)) || content.charAt(pos) == COMMA)) {
-                pos++;
-            }
-        }
-    }
-
-    /**
-     * Parse a single element at the given position
+     * Parse a single element at the given position within {@code end}
      */
     private ElementParseResult parseElementAtPosition(String content, int pos, int end, ParseContext ctx) throws ApplicationException {
         char firstChar = content.charAt(pos);
 
         if (firstChar == QUOTE) {
             // String element
-            int stringEnd = findStringEnd(content, pos + 1);
+            int stringEnd = findStringEnd(content, pos + 1, end);
             if (stringEnd == -1) {
                 throw new ApplicationException("Unterminated string in array");
             }
@@ -277,38 +267,39 @@ public class Builders extends ArrayList<Builder> implements Struct {
             String value = StringUtilities.unescape(content.substring(pos + 1, stringEnd));
             return new ElementParseResult(new Builder(value), stringEnd + 1);
         } else if (firstChar == LEFT_BRACE) {
-            // Object element
-            int objEnd = findMatchingBrace(content, pos);
-            if (objEnd == -1) {
-                throw new ApplicationException("Unmatched opening brace in array");
-            }
-
+            // Object element — parsed in place by offset
             Builder builder = new Builder();
-            builder.parse(content.substring(pos, objEnd + 1), ctx);
-            return new ElementParseResult(builder, objEnd + 1);
-        } else if (firstChar == LEFT_BRACKETS) {
-            // Nested array element
-            int arrayEnd = findMatchingBracket(content, pos);
-            if (arrayEnd == -1) {
-                throw new ApplicationException("Unmatched opening bracket in array");
+            int nextPos;
+            try {
+                nextPos = builder.parseObjectRange(content, pos, end, ctx, true);
+            } catch (ApplicationException e) {
+                if ("Unmatched opening brace".equals(e.getMessage())) {
+                    throw new ApplicationException("Unmatched opening brace in array", e);
+                }
+                throw e;
             }
-
+            return new ElementParseResult(builder, nextPos);
+        } else if (firstChar == LEFT_BRACKETS) {
+            // Nested array element — parsed in place by offset
             Builders nestedBuilders = new Builders();
-            // parseArrayContent recurses directly rather than through parse(),
-            // so this nesting level must be entered/exited explicitly here.
-            try (ParseContext.Scope scope = ctx.enter()) {
-                nestedBuilders.parseArrayContent(content, pos + 1, arrayEnd, ctx);
+            int nextPos;
+            try {
+                nextPos = nestedBuilders.parseArrayRange(content, pos, end, ctx);
+            } catch (ApplicationException e) {
+                if ("Invalid array format: missing closing bracket".equals(e.getMessage())) {
+                    throw new ApplicationException("Unmatched opening bracket in array", e);
+                }
+                throw e;
             }
 
             Object[] objects = new Object[nestedBuilders.size()];
-            // Convert nested array to Builder with indexed keys
             for (int i = 0; i < nestedBuilders.size(); i++) {
                 Builder nested = nestedBuilders.get(i);
                 objects[i] = nested.isSingleValue() ? nested.getValue() : nested;
             }
 
             Builder arrayBuilder = new Builder(objects);
-            return new ElementParseResult(arrayBuilder, arrayEnd + 1);
+            return new ElementParseResult(arrayBuilder, nextPos);
         } else {
             // Primitive element (number, boolean, null)
             int elementEnd = findElementEnd(content, pos, end);
@@ -339,10 +330,10 @@ public class Builders extends ArrayList<Builder> implements Struct {
     }
 
     /**
-     * Find the end of a string value
+     * Find the end of a string value within {@code maxEnd}
      */
-    private int findStringEnd(String content, int start) {
-        for (int i = start; i < content.length(); i++) {
+    private int findStringEnd(String content, int start, int maxEnd) {
+        for (int i = start; i < maxEnd; i++) {
             char c = content.charAt(i);
             if (c == ESCAPE_CHAR) {
                 i++; // Skip escaped character

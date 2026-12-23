@@ -66,6 +66,8 @@ public class SQLiteGenerator implements Generator {
 
     @Override
     public void create(String className, String table) throws ApplicationException {
+        SQLIdentifier.requireJavaClassName(className);
+        SQLIdentifier.requireName(table);
         StringBuilder java_member_declaration = new StringBuilder();
         StringBuilder java_method_declaration = new StringBuilder();
         StringBuilder java_method_setdata = new StringBuilder();

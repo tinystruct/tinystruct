@@ -68,6 +68,8 @@ public class SimpleMail implements MailService {
         this.properties.put("mail.smtp.port", port);
         this.properties.put("mail.smtp.auth", "true");
         this.properties.put("mail.smtp.starttls.enable", "true");
+        this.properties.put("mail.smtp.starttls.required", "true");
+        this.properties.put("mail.smtp.ssl.checkserveridentity", "true");
         
         this.username = username;
         this.password = password;
@@ -122,10 +124,22 @@ public class SimpleMail implements MailService {
         }
     }
 
+    private static void rejectHeaderLineBreaks(String value, String fieldName) {
+        if (value != null) {
+            for (int i = 0; i < value.length(); i++) {
+                char c = value.charAt(i);
+                if (c == '\r' || c == '\n' || c == '\0') {
+                    throw new IllegalArgumentException(fieldName + " must not contain CR/LF/NUL characters");
+                }
+            }
+        }
+    }
+
     /**
      * Sets the email subject.
      */
     public SimpleMail setSubject(String mailSubject) {
+        rejectHeaderLineBreaks(mailSubject, "Mail subject");
         this.subject = mailSubject;
         return this;
     }
@@ -160,6 +174,7 @@ public class SimpleMail implements MailService {
      * Sets the sender's display name.
      */
     public SimpleMail setFrom(String fromName) {
+        rejectHeaderLineBreaks(fromName, "Mail sender name");
         this.fromName = fromName;
         return this;
     }
@@ -169,6 +184,7 @@ public class SimpleMail implements MailService {
      */
     public SimpleMail setTo(String to) throws ApplicationException {
         try {
+            rejectHeaderLineBreaks(to, "Recipient address");
             clearRecipients();
             addTo(to);
             return this;
@@ -182,7 +198,8 @@ public class SimpleMail implements MailService {
      */
     public SimpleMail addTo(String to) throws ApplicationException {
         try {
-            this.to.add(new InternetAddress(to));
+            rejectHeaderLineBreaks(to, "Recipient address");
+            this.to.add(new InternetAddress(to, true));
             return this;
         } catch (Exception e) {
             throw new ApplicationException("Invalid recipient address: " + to, e);
@@ -194,7 +211,8 @@ public class SimpleMail implements MailService {
      */
     public SimpleMail addCopyTo(String copyTo) throws ApplicationException {
         try {
-            this.copyTo.add(new InternetAddress(copyTo));
+            rejectHeaderLineBreaks(copyTo, "CC address");
+            this.copyTo.add(new InternetAddress(copyTo, true));
             return this;
         } catch (Exception e) {
             throw new ApplicationException("Invalid CC address: " + copyTo, e);
@@ -206,7 +224,8 @@ public class SimpleMail implements MailService {
      */
     public SimpleMail addBehindCopyTo(String bccTo) throws ApplicationException {
         try {
-            this.behindCopyTo.add(new InternetAddress(bccTo));
+            rejectHeaderLineBreaks(bccTo, "BCC address");
+            this.behindCopyTo.add(new InternetAddress(bccTo, true));
             return this;
         } catch (Exception e) {
             throw new ApplicationException("Invalid BCC address: " + bccTo, e);

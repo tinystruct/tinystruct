@@ -4,6 +4,7 @@ import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Objects;
 
 public class Attachment implements FileEntity {
 
@@ -107,15 +108,91 @@ public class Attachment implements FileEntity {
     }
 
     /**
-     * @return the associated File if this data is represented in a file
-     * @throws IOException if this data is not represented by a file
+     * Writes the attachment content to a server-controlled temporary file and returns it.
+     * Never writes directly to the client-supplied {@code fileName}, preventing path traversal
+     * and arbitrary file overwrite (CWE-22). Use {@link #saveTo(Path)} to store the file inside
+     * a specific directory using its sanitized basename.
+     *
+     * @return the temporary File containing the attachment bytes
+     * @throws IOException if creating or writing the temporary file fails
      */
     @Override
     public File getFile() throws IOException {
-        if(this.content == null) throw new IllegalArgumentException("File content is empty.");
+        if (this.content == null) throw new IllegalArgumentException("File content is empty.");
 
-        Path path = Files.write(Path.of(fileName), this.content);
+        Path path = Files.createTempFile("tinystruct-upload-", safeExtensionSuffix(this.fileName));
+        Files.write(path, this.content);
         return path.toFile();
+    }
+
+    /**
+     * Saves the attachment inside {@code targetDirectory} using the sanitized basename of
+     * {@link #getFilename()}, ensuring the resolved destination cannot escape {@code targetDirectory}.
+     *
+     * @param targetDirectory destination directory
+     * @return the written file path
+     * @throws IOException if the filename is invalid/unsafe or writing fails
+     */
+    public Path saveTo(Path targetDirectory) throws IOException {
+        if (this.content == null) {
+            throw new IllegalArgumentException("File content is empty.");
+        }
+        Objects.requireNonNull(targetDirectory, "targetDirectory cannot be null");
+        String safeName = sanitizeBasename(this.fileName);
+        if (safeName == null) {
+            throw new IOException("Invalid or unsafe attachment filename");
+        }
+        Path base = targetDirectory.toAbsolutePath().normalize();
+        Path destination = base.resolve(safeName).normalize();
+        if (!destination.startsWith(base) || destination.equals(base)) {
+            throw new IOException("Attachment destination escapes target directory");
+        }
+        Files.createDirectories(base);
+        return Files.write(destination, this.content);
+    }
+
+    private static String sanitizeBasename(String rawFilename) {
+        if (rawFilename == null) {
+            return null;
+        }
+        int lastSlash = Math.max(rawFilename.lastIndexOf('/'), rawFilename.lastIndexOf('\\'));
+        String candidate = lastSlash >= 0 ? rawFilename.substring(lastSlash + 1) : rawFilename;
+        int colonIdx = candidate.lastIndexOf(':');
+        if (colonIdx >= 0) {
+            candidate = candidate.substring(colonIdx + 1);
+        }
+        StringBuilder cleaned = new StringBuilder(candidate.length());
+        for (int i = 0; i < candidate.length(); i++) {
+            char c = candidate.charAt(i);
+            if (c >= 0x20 && c != 0x7F) {
+                cleaned.append(c);
+            }
+        }
+        String result = cleaned.toString().trim();
+        while (result.endsWith(".") || result.endsWith(" ")) {
+            if (".".equals(result) || "..".equals(result)) {
+                return null;
+            }
+            result = result.substring(0, result.length() - 1);
+        }
+        if (result.isEmpty() || ".".equals(result) || "..".equals(result)) {
+            return null;
+        }
+        return result;
+    }
+
+    private static String safeExtensionSuffix(String rawFilename) {
+        String safeName = sanitizeBasename(rawFilename);
+        if (safeName != null) {
+            int dot = safeName.lastIndexOf('.');
+            if (dot > 0 && dot < safeName.length() - 1) {
+                String ext = safeName.substring(dot);
+                if (ext.length() <= 16 && ext.matches("\\.[A-Za-z0-9_-]+")) {
+                    return ext;
+                }
+            }
+        }
+        return ".tmp";
     }
 
     /**

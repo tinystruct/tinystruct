@@ -31,7 +31,7 @@ import java.util.logging.Logger;
  * Optimized Builder class represents a key-value data structure, similar to a JSON object.
  * This version includes significant performance improvements over the original implementation.
  */
-public class Builder extends HashMap<String, Object> implements Struct {
+public final class Builder extends HashMap<String, Object> implements Struct {
 
     private static final long serialVersionUID = 3484789992424316230L;
     private static final Logger logger = Logger.getLogger(Builder.class.getName());
@@ -280,10 +280,10 @@ public class Builder extends HashMap<String, Object> implements Struct {
             } else if (element.getClass().isArray()) {
                 // Recurse into nested arrays instead of printing JVM identity strings like "[I@...".
                 append(buffer, element);
-            } else if (element.getClass() == Builder.class) {
-                ((Builder) element).append(buffer);
-            } else if (element.getClass() == Builders.class) {
-                ((Builders) element).append(buffer);
+            } else if (element instanceof Builder nested) {
+                nested.append(buffer);
+            } else if (element instanceof Builders nested) {
+                nested.append(buffer);
             } else if (element instanceof Integer iv) {
                 buffer.append(iv.intValue());
             } else if (element instanceof Long lv) {
@@ -311,11 +311,10 @@ public class Builder extends HashMap<String, Object> implements Struct {
             buffer.append(NULL_STRING);
         } else if (value.getClass().isArray()) {
             append(buffer, value);
-        } else if (value.getClass() == Builder.class) {
-            // Exact class check: subclasses overriding toString() fall through to buffer.append(value).
-            ((Builder) value).append(buffer);
-        } else if (value.getClass() == Builders.class) {
-            ((Builders) value).append(buffer);
+        } else if (value instanceof Builder nested) {
+            nested.append(buffer);
+        } else if (value instanceof Builders nested) {
+            nested.append(buffer);
         } else if (value instanceof Integer i) {
             // Write primitive digits directly without allocating a temporary String.
             buffer.append(i.intValue());
@@ -323,7 +322,7 @@ public class Builder extends HashMap<String, Object> implements Struct {
             buffer.append(l.longValue());
         } else if (value instanceof Boolean b) {
             buffer.append(b.booleanValue());
-        } else if (value instanceof Number || value instanceof Builder || value instanceof Builders) {
+        } else if (value instanceof Number) {
             buffer.append(value);
         } else {
             buffer.append(QUOTE)
@@ -404,10 +403,10 @@ public class Builder extends HashMap<String, Object> implements Struct {
                 writer.writeQuotedEscapedChar(c);
             } else if (element.getClass().isArray()) {
                 writeArray(writer, element);
-            } else if (element.getClass() == Builder.class) {
-                ((Builder) element).writeTo(writer);
-            } else if (element.getClass() == Builders.class) {
-                ((Builders) element).writeTo(writer);
+            } else if (element instanceof Builder nested) {
+                nested.writeTo(writer);
+            } else if (element instanceof Builders nested) {
+                nested.writeTo(writer);
             } else if (element instanceof Integer iv) {
                 writer.writeInt(iv);
             } else if (element instanceof Long lv) {
@@ -439,18 +438,17 @@ public class Builder extends HashMap<String, Object> implements Struct {
             writer.writeNull();
         } else if (value.getClass().isArray()) {
             writeArray(writer, value);
-        } else if (value.getClass() == Builder.class) {
-            // Exact class check: subclasses overriding toString() fall through to writeUtf8(value.toString()).
-            ((Builder) value).writeTo(writer);
-        } else if (value.getClass() == Builders.class) {
-            ((Builders) value).writeTo(writer);
+        } else if (value instanceof Builder nested) {
+            nested.writeTo(writer);
+        } else if (value instanceof Builders nested) {
+            nested.writeTo(writer);
         } else if (value instanceof Integer i) {
             writer.writeInt(i);
         } else if (value instanceof Long l) {
             writer.writeLong(l);
         } else if (value instanceof Boolean b) {
             writer.writeBoolean(b);
-        } else if (value instanceof Number || value instanceof Builder || value instanceof Builders) {
+        } else if (value instanceof Number) {
             writer.writeUtf8(value.toString());
         } else {
             writer.writeQuotedEscaped(value.toString());
@@ -531,12 +529,87 @@ public class Builder extends HashMap<String, Object> implements Struct {
                 throw new ApplicationException("Invalid data format:" + resource);
             }
 
-            // Find the closing position of the JSON structure
-            this.closedPosition = this.seekPosition(resource);
+            // Find the closing position and parse key-value pairs in a single zero-copy pass
+            int nextPos = parseObjectRange(resource, 0, resource.length(), ctx, false);
+            this.closedPosition = nextPos;
+        }
+    }
 
-            if (closedPosition > 2) { // Must have content between braces
-                String values = resource.substring(1, closedPosition - 1);
-                this.parseKeyValuePairs(values, ctx);
+    /**
+     * Single-pass, offset-based object parser that avoids pre-scanning matching braces and
+     * avoids copying nested substrings at each recursion level (preventing O(N^2) CPU/memory DoS).
+     *
+     * @param content      full JSON source string
+     * @param openBracePos index of {@code '{'} in {@code content}
+     * @param limit        exclusive upper bound in {@code content}
+     * @param ctx          shared recursion-depth tracker
+     * @param enterScope   whether to enter a new {@link ParseContext} scope (true for nested calls)
+     * @return index immediately after the matching closing {@code '}'}
+     */
+    int parseObjectRange(String content, int openBracePos, int limit, ParseContext ctx, boolean enterScope)
+            throws ApplicationException {
+        ParseContext.Scope scope = enterScope ? ctx.enter() : null;
+        try {
+            if (openBracePos >= limit || content.charAt(openBracePos) != LEFT_BRACE) {
+                throw new ApplicationException("Invalid data format");
+            }
+            int pos = openBracePos + 1;
+            while (pos < limit) {
+                while (pos < limit && Character.isWhitespace(content.charAt(pos))) {
+                    pos++;
+                }
+                if (pos >= limit) {
+                    break;
+                }
+                char ch = content.charAt(pos);
+                if (ch == RIGHT_BRACE) {
+                    this.closedPosition = (pos - openBracePos) + 1;
+                    return pos + 1;
+                }
+                if (ch != QUOTE) {
+                    throw new ApplicationException("Expected quote at position " + (pos - openBracePos));
+                }
+
+                // Parse key
+                pos++; // Skip opening quote
+                int keyStart = pos;
+                while (pos < limit && content.charAt(pos) != QUOTE) {
+                    if (content.charAt(pos) == ESCAPE_CHAR) {
+                        pos++; // Skip escaped character
+                    }
+                    pos++;
+                }
+                if (pos >= limit) {
+                    throw new ApplicationException("Unterminated key");
+                }
+                String key = StringUtilities.unescape(content.substring(keyStart, pos));
+                pos++; // Skip closing quote
+
+                // Skip whitespace and find colon
+                while (pos < limit && Character.isWhitespace(content.charAt(pos))) {
+                    pos++;
+                }
+                if (pos >= limit || content.charAt(pos) != COLON) {
+                    throw new ApplicationException("Expected colon after key");
+                }
+                pos++; // Skip colon
+
+                // Parse value in place
+                ValueParseResult result = parseValueAtPosition(content, pos, limit, ctx);
+                this.put(key, result.value);
+                pos = result.nextPosition;
+
+                while (pos < limit && Character.isWhitespace(content.charAt(pos))) {
+                    pos++;
+                }
+                if (pos < limit && content.charAt(pos) == COMMA) {
+                    pos++;
+                }
+            }
+            throw new ApplicationException("Unmatched opening brace");
+        } finally {
+            if (scope != null) {
+                scope.close();
             }
         }
     }
@@ -560,84 +633,17 @@ public class Builder extends HashMap<String, Object> implements Struct {
     }
 
     /**
-     * Optimized key-value pairs parsing with reduced method calls
+     * Optimized value parsing with offset bounds (no nested substring copying or double scanning).
      */
-    private void parseKeyValuePairs(String content, ParseContext ctx) throws ApplicationException {
-        if (content == null || content.trim().isEmpty()) {
-            return;
-        }
-
-        int pos = 0;
-        int length = content.length();
-
-        while (pos < length) {
-            // Skip whitespace
-            while (pos < length && Character.isWhitespace(content.charAt(pos))) {
-                pos++;
-            }
-
-            if (pos >= length) break;
-
-            if (content.charAt(pos) != QUOTE) {
-                throw new ApplicationException("Expected quote at position " + pos);
-            }
-
-            // Parse key
-            pos++; // Skip opening quote
-            int keyStart = pos;
-            while (pos < length && content.charAt(pos) != QUOTE) {
-                if (content.charAt(pos) == ESCAPE_CHAR) {
-                    pos++; // Skip escaped character
-                }
-                pos++;
-            }
-
-            if (pos >= length) {
-                throw new ApplicationException("Unterminated key");
-            }
-
-            String key = StringUtilities.unescape(content.substring(keyStart, pos));
-            pos++; // Skip closing quote
-
-            // Skip whitespace and find colon
-            while (pos < length && Character.isWhitespace(content.charAt(pos))) {
-                pos++;
-            }
-
-            if (pos >= length || content.charAt(pos) != COLON) {
-                throw new ApplicationException("Expected colon after key");
-            }
-            pos++; // Skip colon
-
-            // Parse value
-            ValueParseResult result = parseValueAtPosition(content, pos, ctx);
-            this.put(key, result.value);
-            pos = result.nextPosition;
-
-            // Skip comma if present
-            while (pos < length && Character.isWhitespace(content.charAt(pos))) {
-                pos++;
-            }
-
-            if (pos < length && content.charAt(pos) == COMMA) {
-                pos++;
-            }
-        }
-    }
-
-    /**
-     * Optimized value parsing with position tracking
-     */
-    private ValueParseResult parseValueAtPosition(String content, int startPos, ParseContext ctx) throws ApplicationException {
+    private ValueParseResult parseValueAtPosition(String content, int startPos, int limit, ParseContext ctx) throws ApplicationException {
         int pos = startPos;
-        int length = content.length();
 
         // Skip whitespace
-        while (pos < length && Character.isWhitespace(content.charAt(pos))) {
+        while (pos < limit && Character.isWhitespace(content.charAt(pos))) {
             pos++;
         }
 
-        if (pos >= length) {
+        if (pos >= limit) {
             return new ValueParseResult(null, pos);
         }
 
@@ -647,14 +653,14 @@ public class Builder extends HashMap<String, Object> implements Struct {
             // String value
             pos++; // Skip opening quote
             int valueStart = pos;
-            while (pos < length && content.charAt(pos) != QUOTE) {
+            while (pos < limit && content.charAt(pos) != QUOTE) {
                 if (content.charAt(pos) == ESCAPE_CHAR) {
                     pos++; // Skip escaped character
                 }
                 pos++;
             }
 
-            if (pos >= length) {
+            if (pos >= limit) {
                 throw new ApplicationException("Unterminated string value");
             }
 
@@ -664,31 +670,19 @@ public class Builder extends HashMap<String, Object> implements Struct {
             return new ValueParseResult(value, pos);
 
         } else if (firstChar == LEFT_BRACE) {
-            // Nested object
-            int objEnd = findMatchingBrace(content, pos);
-            if (objEnd == -1) {
-                throw new ApplicationException("Unmatched opening brace");
-            }
-
+            // Nested object — parsed directly by offset without pre-scanning or substring slicing
             Builder nested = new Builder();
-            nested.parse(content.substring(pos, objEnd + 1), ctx);
-
-            return new ValueParseResult(nested, objEnd + 1);
+            int nextPos = nested.parseObjectRange(content, pos, limit, ctx, true);
+            return new ValueParseResult(nested, nextPos);
 
         } else if (firstChar == LEFT_BRACKETS) {
-            // Array
-            int arrayEnd = findMatchingBracket(content, pos);
-            if (arrayEnd == -1) {
-                throw new ApplicationException("Unmatched opening bracket");
-            }
-
+            // Nested array — parsed directly by offset without pre-scanning or substring slicing
             Builders builders = new Builders();
-            builders.parse(content.substring(pos, arrayEnd + 1), ctx);
-
-            return new ValueParseResult(builders, arrayEnd + 1);
+            int nextPos = builders.parseArrayRange(content, pos, limit, ctx);
+            return new ValueParseResult(builders, nextPos);
         } else {
             // Primitive value (number, boolean, null)
-            int valueEnd = findValueEnd(content, pos);
+            int valueEnd = findValueEnd(content, pos, limit);
             String valueStr = content.substring(pos, valueEnd).trim();
             Object value = parsePrimitiveValue(valueStr);
 
@@ -710,13 +704,12 @@ public class Builder extends HashMap<String, Object> implements Struct {
     }
 
     /**
-     * Find the end of a primitive value
+     * Find the end of a primitive value within {@code limit}
      */
-    private int findValueEnd(String content, int start) {
+    private int findValueEnd(String content, int start, int limit) {
         int pos = start;
-        int length = content.length();
 
-        while (pos < length) {
+        while (pos < limit) {
             char c = content.charAt(pos);
             if (c == COMMA || c == RIGHT_BRACE || c == RIGHT_BRACKETS) {
                 break;

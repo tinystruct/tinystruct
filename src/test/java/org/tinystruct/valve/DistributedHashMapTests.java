@@ -195,6 +195,20 @@ public class DistributedHashMapTests {
     }
 
     @Test
+    void testNonAsciiKeysSurviveReload() throws Exception {
+        Queue<String> queue = new LinkedList<>();
+        queue.add(TEST_VALUE);
+        map.put("café-中文", queue);
+        // A second put reloads the file; the first key must still be there.
+        map.put("other", new LinkedList<>(queue));
+        assertNotNull(map.get("café-中文"));
+
+        try (DistributedHashMap<String> reopened = new DistributedHashMap<>(dataFile)) {
+            assertNotNull(reopened.get("café-中文"));
+        }
+    }
+
+    @Test
     void testErrorConditions() {
         // Test null key
         assertThrows(NullPointerException.class, () -> map.put(null, new LinkedList<>()));

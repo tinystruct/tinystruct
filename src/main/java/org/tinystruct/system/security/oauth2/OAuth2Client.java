@@ -65,7 +65,9 @@ public class OAuth2Client implements Authentication {
 
         try {
             URL uri = URI.create(tokenUri).toURL();
-            URLRequest request = createBaseRequest(uri);
+            // RFC 6749 §3.2 / §4.1.3: token requests MUST use HTTP POST so credentials and
+            // authorization codes/secrets are sent in the form body rather than URL query strings.
+            URLRequest request = createBaseRequest(uri, Method.POST);
             request.setHeader(Header.AUTHORIZATION.name(), createBasicAuth(clientId, clientSecret));
             parameters.forEach(request::setParameter);
 
@@ -144,9 +146,15 @@ public class OAuth2Client implements Authentication {
      * @return A configured URLRequest instance
      */
     private URLRequest createBaseRequest(URL url) {
+        return createBaseRequest(url, Method.GET);
+    }
+
+    URLRequest createBaseRequest(URL url, Method method) {
         URLRequest request = new URLRequest(url);
-        request.setMethod(Method.GET.name());
-        request.setHeader(Header.CONTENT_TYPE.name(), CONTENT_TYPE);
+        request.setMethod(method.name());
+        if (method == Method.POST || method == Method.PUT || method == Method.PATCH) {
+            request.setHeader(Header.CONTENT_TYPE.name(), CONTENT_TYPE);
+        }
         request.setHeader(Header.CACHE_CONTROL.name(), CACHE_CONTROL);
         return request;
     }

@@ -1,8 +1,10 @@
 package org.tinystruct.http;
 
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -10,7 +12,8 @@ import java.util.logging.Logger;
  * Standard Header Names.
  */
 public class Header implements Cloneable {
-    private static final Map<String, Header> map = new HashMap<>();
+    private static Map<String, Header> map = new HashMap<>();
+    private static boolean initialized = false;
 
     /**
      * {@code "Accept"}
@@ -421,14 +424,22 @@ public class Header implements Cloneable {
      * {@code "Not-Supported"}
      */
     public static final Header NOT_SUPPORTED = new Header("Not-Supported");
+
+    static {
+        map = Collections.unmodifiableMap(map);
+        initialized = true;
+    }
+
     private final String name;
     private StandardValue[] options;
     private Object value;
     private static final Logger logger = Logger.getLogger(Header.class.getName());
 
     public Header(String name) {
-        this.name = name;
-        map.put(this.name.toLowerCase(Locale.ROOT), this);
+        this.name = Objects.requireNonNull(name, "Header name cannot be null");
+        if (!initialized) {
+            map.put(this.name.toLowerCase(Locale.ROOT), this);
+        }
     }
 
     public Header(String name, StandardValue[] options) {
@@ -437,17 +448,19 @@ public class Header implements Cloneable {
     }
 
     public static Header value0f(String name) {
-        try {
-            return Header.valueOf(name.toLowerCase(Locale.ROOT));
-        } catch (IllegalArgumentException e) {
-            return new Header(name);
-        }
+        Objects.requireNonNull(name, "Header name cannot be null");
+        Header header = map.get(name.toLowerCase(Locale.ROOT));
+        return header != null ? header : new Header(name);
     }
 
     private static Header valueOf(String name) {
         Header header;
         if ((header = map.get(name)) == null) throw new IllegalArgumentException();
         return header;
+    }
+
+    static int registeredHeaderCount() {
+        return map.size();
     }
 
     @Override

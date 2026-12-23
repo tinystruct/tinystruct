@@ -378,8 +378,7 @@ public class MCPServer extends MCPApplication {
                     level = Level.parse(levelStr);
                     break;
             }
-            Logger.getLogger("").setLevel(level);
-            // Also set for MCP package specifically
+            // Scope log-level changes strictly to the MCP package logger; never mutate the JVM root logger.
             Logger.getLogger("org.tinystruct.mcp").setLevel(level);
             LOGGER.info("Log level set to " + level);
 

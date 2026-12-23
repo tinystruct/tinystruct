@@ -193,4 +193,54 @@ public class DistributedLockTests {
         t.join();
     }
 
+    @Test
+    void testFairOrderingAcrossSharedLockIdInstances() throws Exception {
+        String sharedId = java.util.UUID.randomUUID().toString();
+        DistributedLock holderLock = new DistributedLock(sharedId);
+        int waiterCount = 5;
+        java.util.List<Integer> acquisitionOrder = java.util.Collections.synchronizedList(new java.util.ArrayList<>());
+        Thread[] waiters = new Thread[waiterCount];
+
+        holderLock.lock();
+        try {
+            for (int i = 0; i < waiterCount; i++) {
+                final int index = i;
+                // Distinct DistributedLock instance per thread sharing the same lockId
+                final DistributedLock waiterLock = new DistributedLock(sharedId);
+                CountDownLatch started = new CountDownLatch(1);
+                waiters[i] = new Thread(() -> {
+                    started.countDown();
+                    waiterLock.lock();
+                    try {
+                        acquisitionOrder.add(index);
+                    } finally {
+                        waiterLock.unlock();
+                    }
+                }, "FairWaiter-" + i);
+                waiters[i].start();
+                started.await();
+                // Wait until this thread is actually parked in the fair lock queue before
+                // starting the next waiter, so arrival order is deterministic.
+                long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+                while (waiters[i].getState() != Thread.State.WAITING && System.nanoTime() < deadline) {
+                    Thread.sleep(5);
+                }
+                assertEquals(Thread.State.WAITING, waiters[i].getState(),
+                        "Waiter " + i + " should be queued before starting next waiter");
+            }
+        } finally {
+            holderLock.unlock();
+        }
+
+        for (Thread waiter : waiters) {
+            waiter.join(10_000);
+            assertFalse(waiter.isAlive(), waiter.getName() + " should have completed");
+        }
+
+        assertEquals(java.util.List.of(0, 1, 2, 3, 4), acquisitionOrder,
+                "Waiters on distinct DistributedLock instances with the same lockId should acquire in FIFO order");
+        assertEquals(0, DistributedLock.activeLocalLockCount(),
+                "Per-ID local lock entries should be cleaned up once no thread holds or waits on them");
+    }
+
 }

@@ -27,7 +27,15 @@ public class Headers {
     }
 
     public boolean contains(Header header) {
-        return this.names.contains(header.name());
+        if (header == null) {
+            return false;
+        }
+        for (String existing : this.names) {
+            if (existing.equalsIgnoreCase(header.name())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     public HashSet<Header> values() {

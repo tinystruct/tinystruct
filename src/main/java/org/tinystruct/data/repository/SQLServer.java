@@ -18,6 +18,7 @@ package org.tinystruct.data.repository;
 import org.tinystruct.ApplicationException;
 import org.tinystruct.data.DatabaseOperator;
 import org.tinystruct.data.component.*;
+import org.tinystruct.data.tools.SQLIdentifier;
 
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -98,6 +99,8 @@ public class SQLServer extends AbstractDataRepository {
 
     /** Builds {@code INSERT INTO [table] ([a],[b]) VALUES(?,?)}. */
     static String insertSql(String table, List<FieldInfo> columns) {
+        String cleanTable = stripBrackets(table);
+        SQLIdentifier.requireTable(cleanTable);
         StringBuilder names = new StringBuilder();
         StringBuilder marks = new StringBuilder();
         for (FieldInfo field : columns) {
@@ -105,15 +108,31 @@ public class SQLServer extends AbstractDataRepository {
                 names.append(',');
                 marks.append(',');
             }
-            names.append(quote(field.getColumnName()));
+            names.append(quoteColumn(field.getColumnName()));
             marks.append('?');
         }
-        return "INSERT INTO " + quote(table) + " (" + names + ") VALUES(" + marks + ")";
+        return "INSERT INTO " + quoteTable(cleanTable) + " (" + names + ") VALUES(" + marks + ")";
     }
 
-    /** Bracket-quotes an identifier, dropping any brackets it already has. */
-    private static String quote(String identifier) {
-        return "[" + identifier.replace("[", "").replace("]", "") + "]";
+    private static String stripBrackets(String identifier) {
+        if (identifier == null) {
+            throw new IllegalArgumentException("Invalid SQL identifier: null");
+        }
+        return identifier.replace("[", "").replace("]", "");
+    }
+
+    private static String quoteColumn(String column) {
+        String clean = SQLIdentifier.requireName(stripBrackets(column));
+        return "[" + clean + "]";
+    }
+
+    private static String quoteTable(String cleanTable) {
+        String[] parts = cleanTable.split("\\.", -1);
+        if (parts.length == 2) {
+            return "[" + SQLIdentifier.requireName(parts[0]) + "].["
+                    + SQLIdentifier.requireName(parts[1]) + "]";
+        }
+        return "[" + SQLIdentifier.requireName(cleanTable) + "]";
     }
 
     /**
@@ -141,7 +160,9 @@ public class SQLServer extends AbstractDataRepository {
     }
     @Override
     public boolean delete(Object Id, String table) throws ApplicationException {
-        String SQL = "DELETE FROM [" + table + "] WHERE id=?";
+        String cleanTable = stripBrackets(table);
+        SQLIdentifier.requireTable(cleanTable);
+        String SQL = "DELETE FROM " + quoteTable(cleanTable) + " WHERE id=?";
 
         try (DatabaseOperator operator = new DatabaseOperator()) {
             PreparedStatement ps = operator.preparedStatement(SQL, new Object[] {});
@@ -155,6 +176,8 @@ public class SQLServer extends AbstractDataRepository {
     @Override
     public boolean update(Field ready_fields, String table)
             throws ApplicationException {
+        String cleanTable = stripBrackets(table);
+        SQLIdentifier.requireTable(cleanTable);
         String dot = ",";
         StringBuilder expressions = new StringBuilder();
         FieldInfo currentField;
@@ -168,20 +191,21 @@ public class SQLServer extends AbstractDataRepository {
 
             if ("Id".equalsIgnoreCase(currentField.getName())) {
                 Id = currentField.value();
-                idColumn = currentField.getColumnName();
+                idColumn = SQLIdentifier.requireName(stripBrackets(currentField.getColumnName()));
                 continue;
             }
 
             if (currentField.value() != null) {
+                String colQuad = quoteColumn(currentField.getColumnName());
                 fieldNames.add(currentProperty);
                 if (expressions.length() == 0)
-                    expressions.append("[").append(currentField.getColumnName()).append("]").append("=?");
+                    expressions.append(colQuad).append("=?");
                 else
-                    expressions.append(dot).append("[").append(currentField.getColumnName()).append("]").append("=?");
+                    expressions.append(dot).append(colQuad).append("=?");
             }
         }
 
-        String SQL = "UPDATE [" + table.replaceAll("\\[", "").replaceAll("\\]", "") + "] SET " + expressions + " WHERE [" + idColumn + "]=?";
+        String SQL = "UPDATE " + quoteTable(cleanTable) + " SET " + expressions + " WHERE [" + idColumn + "]=?";
         try (DatabaseOperator operator = new DatabaseOperator()) {
             PreparedStatement ps = operator.preparedStatement(SQL, new Object[] {});
             

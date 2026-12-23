@@ -27,23 +27,62 @@ import static org.tinystruct.transfer.http.upload.ContentDisposition.LINE;
 
 public class HTTPHandler implements URLHandler {
 
+    public static final String SSRF_PROTECTION_SETTING = "http.ssrf.protection";
+    public static final String MAX_RESPONSE_BYTES_SETTING = "http.max.response.bytes";
+    static final long DEFAULT_MAX_RESPONSE_BYTES = 50L * 1024L * 1024L; // 50 MB
+    private static final int MAX_SSRF_SAFE_REDIRECTS = 5;
+
     private Boolean followRedirects = true;
+    private boolean blockPrivateNetworks = "true".equalsIgnoreCase(new org.tinystruct.system.Settings().get(SSRF_PROTECTION_SETTING));
+    private long maxResponseBytes = resolveConfiguredMaxResponseBytes();
+
+    private static long resolveConfiguredMaxResponseBytes() {
+        String configured = new org.tinystruct.system.Settings().get(MAX_RESPONSE_BYTES_SETTING);
+        if (configured != null && !configured.trim().isEmpty()) {
+            try {
+                long parsed = Long.parseLong(configured.trim());
+                if (parsed > 0) {
+                    return parsed;
+                }
+            } catch (NumberFormatException ignored) {
+                // fall back to default
+            }
+        }
+        return DEFAULT_MAX_RESPONSE_BYTES;
+    }
+
+    public HTTPHandler setBlockPrivateNetworks(boolean blockPrivateNetworks) {
+        this.blockPrivateNetworks = blockPrivateNetworks;
+        return this;
+    }
+
+    public boolean isBlockPrivateNetworks() {
+        return this.blockPrivateNetworks;
+    }
+
+    public HTTPHandler setMaxResponseBytes(long maxResponseBytes) {
+        if (maxResponseBytes <= 0) {
+            throw new IllegalArgumentException("maxResponseBytes must be positive: " + maxResponseBytes);
+        }
+        this.maxResponseBytes = maxResponseBytes;
+        return this;
+    }
+
+    public long getMaxResponseBytes() {
+        return this.maxResponseBytes;
+    }
 
     @Override
     public URLResponse handleRequest(URLRequest request) throws ApplicationException {
-        HttpClient client = buildClient(request);
         try {
-            HttpResponse<InputStream> response;
-            HttpRequest httpRequest = buildHttpRequest(request);
-            response = client.send(httpRequest,
-                    HttpResponse.BodyHandlers.ofInputStream());
+            HttpResponse<InputStream> response = sendWithRedirectPolicy(request);
             // Auto-detect SSE by Content-Type
-            String contentType = request.getHeaders().get("Content-Type");
+            String contentType = findHeaderIgnoreCase(request.getHeaders(), "Content-Type");
             if (contentType != null && contentType.contains("text/event-stream")) {
                 return new HTTPResponse(response, System.out::println);
             }
 
-            return new HTTPResponse(response);
+            return new HTTPResponse(response, this.maxResponseBytes);
         } catch (IOException e) {
             if (e instanceof ConnectException) {
                 throw new ApplicationException(e.getClass().getSimpleName() + ":Connection Error", e);
@@ -57,16 +96,8 @@ public class HTTPHandler implements URLHandler {
 
     @Override
     public URLResponse handleRequest(URLRequest request, Consumer<String> consumer) throws ApplicationException {
-        HttpClient client = buildClient(request);
         try {
-            HttpResponse<InputStream> response;
-            HttpRequest httpRequest = buildHttpRequest(request);
-            response = client.send(httpRequest,
-                    HttpResponse.BodyHandlers.ofInputStream());
-            // The caller explicitly provided a consumer, so always use the streaming path.
-            // Note: java.net.http.HttpClient transparently handles chunked transfer
-            // encoding
-            // and does not expose the Transfer-Encoding header in the response.
+            HttpResponse<InputStream> response = sendWithRedirectPolicy(request);
             return new HTTPResponse(response, consumer);
         } catch (IOException e) {
             throw new ApplicationException(e.getClass().getSimpleName() + ":" + e.getMessage(), e);
@@ -74,6 +105,195 @@ public class HTTPHandler implements URLHandler {
             Thread.currentThread().interrupt();
             throw new ApplicationException(e.getClass().getSimpleName() + ":" + e.getMessage(), e);
         }
+    }
+
+    private HttpResponse<InputStream> sendWithRedirectPolicy(URLRequest request)
+            throws IOException, InterruptedException, ApplicationException {
+        HttpRequest initialRequest = buildHttpRequest(request);
+        if (!this.blockPrivateNetworks) {
+            HttpClient client = buildClient(request, this.followRedirects);
+            return client.send(initialRequest, HttpResponse.BodyHandlers.ofInputStream());
+        }
+
+        // SSRF protection active: validate every hop's resolved IP and never auto-follow redirects
+        validateUriAgainstSsrf(initialRequest.uri());
+        HttpClient noRedirectClient = buildClient(request, false);
+        HttpRequest currentReq = initialRequest;
+
+        for (int hop = 0; hop <= MAX_SSRF_SAFE_REDIRECTS; hop++) {
+            HttpResponse<InputStream> resp = noRedirectClient.send(currentReq, HttpResponse.BodyHandlers.ofInputStream());
+            int code = resp.statusCode();
+            if (!Boolean.TRUE.equals(this.followRedirects) || !isRedirectStatus(code)) {
+                return resp;
+            }
+            String location = resp.headers().firstValue("Location").orElse(null);
+            if (location == null || location.isEmpty()) {
+                return resp;
+            }
+            // Close unused redirect response body before following next hop
+            if (resp.body() != null) {
+                resp.body().close();
+            }
+            if (hop == MAX_SSRF_SAFE_REDIRECTS) {
+                throw new ApplicationException("Exceeded maximum redirect hops (" + MAX_SSRF_SAFE_REDIRECTS + ")");
+            }
+            URI nextUri;
+            try {
+                nextUri = currentReq.uri().resolve(location);
+            } catch (IllegalArgumentException e) {
+                throw new ApplicationException("Invalid redirect Location header: " + location, e);
+            }
+            validateUriAgainstSsrf(nextUri);
+
+            HttpRequest.Builder nextBuilder = HttpRequest.newBuilder(nextUri);
+            final HttpRequest hopReq = currentReq;
+            hopReq.timeout().ifPresent(nextBuilder::timeout);
+            hopReq.headers().map().forEach((k, vals) -> {
+                if (!"Host".equalsIgnoreCase(k) && !"Content-Length".equalsIgnoreCase(k)
+                        && (sameOrigin(hopReq.uri(), nextUri) || !"Authorization".equalsIgnoreCase(k))) {
+                    vals.forEach(v -> nextBuilder.header(k, v));
+                }
+            });
+            if (code == 303 || ((code == 301 || code == 302) && "POST".equalsIgnoreCase(currentReq.method()))) {
+                nextBuilder.GET();
+            } else {
+                nextBuilder.method(currentReq.method(), currentReq.bodyPublisher().orElse(HttpRequest.BodyPublishers.noBody()));
+            }
+            currentReq = nextBuilder.build();
+        }
+        throw new ApplicationException("Exceeded maximum redirect hops");
+    }
+
+    private static boolean isRedirectStatus(int status) {
+        return status == 301 || status == 302 || status == 303 || status == 307 || status == 308;
+    }
+
+    private static boolean sameOrigin(URI a, URI b) {
+        return Objects.equals(a.getScheme(), b.getScheme())
+                && Objects.equals(a.getHost(), b.getHost())
+                && effectivePort(a) == effectivePort(b);
+    }
+
+    private static int effectivePort(URI uri) {
+        if (uri.getPort() != -1) {
+            return uri.getPort();
+        }
+        return "https".equalsIgnoreCase(uri.getScheme()) ? 443 : 80;
+    }
+
+    static void validateUriAgainstSsrf(URI uri) throws ApplicationException {
+        if (uri == null || uri.getScheme() == null) {
+            throw new ApplicationException("SSRF guard: missing URI scheme");
+        }
+        String scheme = uri.getScheme().toLowerCase(Locale.ROOT);
+        if (!"http".equals(scheme) && !"https".equals(scheme)) {
+            throw new ApplicationException("SSRF guard: disallowed scheme '" + scheme + "'");
+        }
+        String host = uri.getHost();
+        if (host == null || host.trim().isEmpty()) {
+            throw new ApplicationException("SSRF guard: missing URI host");
+        }
+        InetAddress[] addresses;
+        try {
+            addresses = InetAddress.getAllByName(host);
+        } catch (UnknownHostException e) {
+            throw new ApplicationException("SSRF guard: unable to resolve host '" + host + "'", e);
+        }
+        if (addresses.length == 0) {
+            throw new ApplicationException("SSRF guard: host '" + host + "' resolved to no addresses");
+        }
+        for (InetAddress addr : addresses) {
+            if (isPrivateOrReservedAddress(addr)) {
+                throw new ApplicationException("SSRF guard: blocked non-public target address "
+                        + addr.getHostAddress() + " for host '" + host + "'");
+            }
+        }
+    }
+
+    static boolean isPrivateOrReservedAddress(InetAddress addr) {
+        if (addr == null) {
+            return true;
+        }
+        if (addr.isAnyLocalAddress()
+                || addr.isLoopbackAddress()
+                || addr.isLinkLocalAddress()
+                || addr.isSiteLocalAddress()
+                || addr.isMulticastAddress()) {
+            return true;
+        }
+        byte[] raw = addr.getAddress();
+        if (raw.length == 4) {
+            int b0 = raw[0] & 0xFF;
+            int b1 = raw[1] & 0xFF;
+            // 0.0.0.0/8 ("this" network)
+            if (b0 == 0) return true;
+            // 100.64.0.0/10 (Carrier-Grade NAT, RFC 6598)
+            if (b0 == 100 && (b1 & 0xC0) == 64) return true;
+            // 169.254.0.0/16 (link-local / cloud metadata)
+            if (b0 == 169 && b1 == 254) return true;
+            // 240.0.0.0/4 (reserved / broadcast)
+            if (b0 >= 240) return true;
+        } else if (raw.length == 16) {
+            // fc00::/7 (IPv6 Unique Local Addresses, RFC 4193)
+            if ((raw[0] & 0xFE) == 0xFC) {
+                return true;
+            }
+            // ::ffff:0:0/96 (IPv4-mapped IPv6) and ::/96 (IPv4-compatible IPv6)
+            boolean leadingZeros10 = true;
+            for (int i = 0; i < 10; i++) {
+                if (raw[i] != 0) {
+                    leadingZeros10 = false;
+                    break;
+                }
+            }
+            if (leadingZeros10
+                    && ((raw[10] == (byte) 0xFF && raw[11] == (byte) 0xFF)
+                        || (raw[10] == 0 && raw[11] == 0))) {
+                return isEmbeddedIpv4Private(raw, 12);
+            }
+            // 64:ff9b::/96 (NAT64 well-known prefix, RFC 6052)
+            if (raw[0] == 0x00 && raw[1] == 0x64 && raw[2] == (byte) 0xFF && raw[3] == (byte) 0x9B) {
+                boolean middleZeros = true;
+                for (int i = 4; i < 12; i++) {
+                    if (raw[i] != 0) {
+                        middleZeros = false;
+                        break;
+                    }
+                }
+                if (middleZeros) {
+                    return isEmbeddedIpv4Private(raw, 12);
+                }
+            }
+            // 2002::/16 (6to4 prefix, RFC 3056 — embedded IPv4 in bytes 2..5)
+            if (raw[0] == 0x20 && raw[1] == 0x02) {
+                return isEmbeddedIpv4Private(raw, 2);
+            }
+        }
+        return false;
+    }
+
+    private static boolean isEmbeddedIpv4Private(byte[] ipv6Bytes, int offset) {
+        try {
+            byte[] v4 = Arrays.copyOfRange(ipv6Bytes, offset, offset + 4);
+            return isPrivateOrReservedAddress(InetAddress.getByAddress(v4));
+        } catch (UnknownHostException e) {
+            return true;
+        }
+    }
+
+    static byte[] readBoundedBytes(InputStream in, long maxBytes) throws IOException {
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        byte[] buffer = new byte[8192];
+        long total = 0;
+        int n;
+        while ((n = in.read(buffer)) != -1) {
+            total += n;
+            if (total > maxBytes) {
+                throw new IOException("Response body exceeds maximum allowed size (" + maxBytes + " bytes)");
+            }
+            out.write(buffer, 0, n);
+        }
+        return out.toByteArray();
     }
 
     @Override
@@ -122,8 +342,8 @@ public class HTTPHandler implements URLHandler {
      * Returns a shared HttpClient with the proxy, redirect and connect-timeout
      * settings derived from the request, building it on first use.
      */
-    private HttpClient buildClient(URLRequest request) {
-        ClientKey key = new ClientKey(request.getConnectTimeout(), this.followRedirects, resolveProxy(request));
+    private HttpClient buildClient(URLRequest request, boolean followRedirects) {
+        ClientKey key = new ClientKey(request.getConnectTimeout(), followRedirects, resolveProxy(request));
         return CLIENTS.computeIfAbsent(key, HTTPHandler::newClient);
     }
 
@@ -169,14 +389,20 @@ public class HTTPHandler implements URLHandler {
      * Builds an HttpRequest from the URLRequest, handling query parameters,
      * multipart/form-data, URL-encoded forms, and plain body content.
      */
-    private HttpRequest buildHttpRequest(URLRequest request) throws IOException {
+    HttpRequest buildHttpRequest(URLRequest request) throws IOException {
         String boundary = null;
         URI effectiveUri;
 
-        // Determine if we need to use multipart form-data
-        String contentType = request.getHeaders().get("Content-Type");
-        if (contentType != null && contentType.equalsIgnoreCase("multipart/form-data")) {
+        // Determine if parameters belong in the request body rather than the URL query string
+        String contentType = findHeaderIgnoreCase(request.getHeaders(), "Content-Type");
+        boolean isMultipart = contentType != null && contentType.toLowerCase(java.util.Locale.ROOT).startsWith("multipart/form-data");
+        boolean isFormUrlEncodedBody = isUrlEncodedFormWithBody(request, contentType);
+
+        if (isMultipart) {
             boundary = UUID.randomUUID().toString();
+            effectiveUri = URI.create(request.getURL().toString());
+        } else if (isFormUrlEncodedBody) {
+            // Send application/x-www-form-urlencoded parameters strictly in the request body (not in URL)
             effectiveUri = URI.create(request.getURL().toString());
         } else {
             // Append query parameters if available
@@ -200,8 +426,10 @@ public class HTTPHandler implements URLHandler {
         if (request.getHeaders() != null) {
             for (Map.Entry<String, String> header : request.getHeaders().entrySet()) {
                 String key = header.getKey();
-                // Skip restricted headers that HttpClient manages internally
-                if ("Content-Length".equalsIgnoreCase(key) || "Host".equalsIgnoreCase(key)) {
+                // Skip restricted headers that HttpClient manages internally (and Content-Type when boundary overrides it)
+                if ("Content-Length".equalsIgnoreCase(key)
+                        || "Host".equalsIgnoreCase(key)
+                        || (isMultipart && "Content-Type".equalsIgnoreCase(key))) {
                     continue;
                 }
                 reqBuilder.header(key, header.getValue());
@@ -212,8 +440,8 @@ public class HTTPHandler implements URLHandler {
         HttpRequest.BodyPublisher bodyPublisher = buildBodyPublisher(request, boundary, contentType);
 
         if (boundary != null) {
-            // Override Content-Type with the boundary-included version
-            reqBuilder.header("Content-Type", "multipart/form-data; boundary=" + boundary);
+            // Set Content-Type with the generated multipart boundary
+            reqBuilder.setHeader("Content-Type", "multipart/form-data; boundary=" + boundary);
         }
 
         // Set the method with the body publisher — HttpClient natively supports PATCH
@@ -231,8 +459,7 @@ public class HTTPHandler implements URLHandler {
         boolean hasMultipart = boundary != null;
         boolean hasFormData = request.getFormData() != null && request.getFormData().length > 0;
         boolean hasAttachments = request.getAttachments() != null;
-        boolean hasUrlEncodedForm = "application/x-www-form-urlencoded".equalsIgnoreCase(contentType)
-                && request.getParameters() != null && !request.getParameters().isEmpty();
+        boolean hasUrlEncodedForm = isUrlEncodedFormWithBody(request, contentType);
 
         if (!hasBody && !hasMultipart && !hasFormData && !hasAttachments && !hasUrlEncodedForm) {
             return HttpRequest.BodyPublishers.noBody();
@@ -248,6 +475,20 @@ public class HTTPHandler implements URLHandler {
         }
 
         return HttpRequest.BodyPublishers.noBody();
+    }
+
+    private static boolean isUrlEncodedFormWithBody(URLRequest request, String contentType) {
+        if (contentType == null || !contentType.toLowerCase(java.util.Locale.ROOT).startsWith("application/x-www-form-urlencoded")) {
+            return false;
+        }
+        if (request.getParameters() == null || request.getParameters().isEmpty()) {
+            return false;
+        }
+        String method = request.getMethod();
+        return method != null
+                && !"GET".equalsIgnoreCase(method)
+                && !"HEAD".equalsIgnoreCase(method)
+                && !"DELETE".equalsIgnoreCase(method);
     }
 
     /**
@@ -295,16 +536,35 @@ public class HTTPHandler implements URLHandler {
         return HttpRequest.BodyPublishers.ofByteArray(baos.toByteArray());
     }
 
+    private static String findHeaderIgnoreCase(Map<String, String> headers, String targetName) {
+        if (headers == null || targetName == null) {
+            return null;
+        }
+        String direct = headers.get(targetName);
+        if (direct != null) {
+            return direct;
+        }
+        for (Map.Entry<String, String> entry : headers.entrySet()) {
+            if (entry.getKey() != null && targetName.equalsIgnoreCase(entry.getKey())) {
+                return entry.getValue();
+            }
+        }
+        return null;
+    }
+
     // Helper: Build query string from parameters.
     private String buildQuery(Map<String, Object> parameters) {
         StringBuilder queryBuilder = new StringBuilder();
         parameters.forEach((key, value) -> {
+            if (key == null) {
+                return;
+            }
             if (!queryBuilder.isEmpty()) {
                 queryBuilder.append("&");
             }
-            queryBuilder.append(key)
+            queryBuilder.append(URLEncoder.encode(key, StandardCharsets.UTF_8))
                     .append("=")
-                    .append(URLEncoder.encode(value.toString(), StandardCharsets.UTF_8));
+                    .append(value != null ? URLEncoder.encode(value.toString(), StandardCharsets.UTF_8) : "");
         });
         return queryBuilder.toString();
     }
@@ -320,6 +580,10 @@ class HTTPResponse implements URLResponse {
      * Constructor for a standard HTTP response.
      */
     public HTTPResponse(HttpResponse<InputStream> response) {
+        this(response, HTTPHandler.DEFAULT_MAX_RESPONSE_BYTES);
+    }
+
+    public HTTPResponse(HttpResponse<InputStream> response, long maxResponseBytes) {
         this.statusCode = response.statusCode();
         this.headers = response.headers().map();
 
@@ -327,12 +591,12 @@ class HTTPResponse implements URLResponse {
             if (in != null) {
                 String contentEncoding = response.headers()
                         .firstValue("Content-Encoding").orElse(null);
-                InputStream decodedStream = getDecodedInputStream(contentEncoding, in);
-                byte[] bytes = decodedStream.readAllBytes();
-                decodedStream.close();
-                this.body = bytes.length > 0
-                        ? new String(bytes, StandardCharsets.UTF_8)
-                        : null;
+                try (InputStream decodedStream = getDecodedInputStream(contentEncoding, in)) {
+                    byte[] bytes = HTTPHandler.readBoundedBytes(decodedStream, maxResponseBytes);
+                    this.body = bytes.length > 0
+                            ? new String(bytes, StandardCharsets.UTF_8)
+                            : null;
+                }
             } else {
                 this.body = null;
             }

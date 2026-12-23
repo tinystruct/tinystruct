@@ -15,6 +15,7 @@
  *******************************************************************************/
 package org.tinystruct.system.template;
 
+import org.openjdk.nashorn.api.scripting.NashornScriptEngineFactory;
 import org.tinystruct.Application;
 import org.tinystruct.ApplicationException;
 import org.tinystruct.ApplicationRuntimeException;
@@ -35,7 +36,6 @@ import org.xml.sax.SAXException;
 
 import javax.script.ScriptContext;
 import javax.script.ScriptEngine;
-import javax.script.ScriptEngineManager;
 import javax.script.ScriptException;
 import javax.xml.XMLConstants;
 import javax.xml.parsers.DocumentBuilder;
@@ -51,6 +51,8 @@ import java.io.*;
 import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.Map.Entry;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.logging.Logger;
 
 import static org.tinystruct.Application.DEFAULT_BASE_URL;
 
@@ -77,10 +79,11 @@ public class DefaultTemplate implements Template {
             "link", "meta", "param", "source", "track", "wbr", "path"
     ));
 
-    // create a script engine manager
-    // create a JavaScript engine
-    private static final String engineName = "JavaScript";
-    private final ScriptEngine engine;
+    public static final String JAVASCRIPT_ENABLED_SETTING = "template.javascript.enabled";
+    private static final Logger logger = Logger.getLogger(DefaultTemplate.class.getName());
+    private static final AtomicBoolean JS_DEPRECATION_WARNED = new AtomicBoolean(false);
+
+    private ScriptEngine engine;
     final Application app;
     final ActionRegistry registry = ActionRegistry.getInstance();
     Map<String, Variable<?>> variables;
@@ -89,9 +92,6 @@ public class DefaultTemplate implements Template {
 
     public DefaultTemplate(Application app, InputStream in) {
         this.app = app;
-        this.engine = SingletonHolder.manager.getEngineByName(engineName);
-        if (null != this.engine)
-            this.engine.put("self", this.app);
         this.in = in;
 
         this.variables = SharedVariables.getInstance(this.app.getLocale().toString()).getVariables();
@@ -109,13 +109,59 @@ public class DefaultTemplate implements Template {
     public DefaultTemplate(Application app, String view) {
         this.app = app;
         this.view = view;
-        this.engine = SingletonHolder.manager.getEngineByName(engineName);
-        if (null != this.engine) {
-            this.engine.put("self", this.app);
-            this.engine.put("self.toString", "Please don't execute like this.");
-        }
 
         this.variables = SharedVariables.getInstance(this.app.getLocale().toString()).getVariables();
+    }
+
+    private ScriptEngine getOrCreateSandboxedEngine() {
+        if (this.engine == null) {
+            this.engine = createSandboxedEngine(this.app);
+        }
+        return this.engine;
+    }
+
+    private static ScriptEngine createSandboxedEngine(Application app) {
+        // Restrict Nashorn strictly to pure ECMAScript: '--no-java' plus a deny-all ClassFilter
+        // blocks Java.type(), Packages.*, reflection, and arbitrary Java class instantiation.
+        ScriptEngine scriptEngine = SingletonHolder.FACTORY.getScriptEngine(
+                new String[]{"--no-java"},
+                null,
+                className -> false);
+        if (scriptEngine != null) {
+            scriptEngine.put("self", new SafeApplicationView(app));
+        }
+        return scriptEngine;
+    }
+
+    /**
+     * Minimal read-only view exposed as {@code self} inside template {@code <javascript>} blocks,
+     * preventing scripts from mutating application state or reading sensitive configuration secrets.
+     */
+    public static final class SafeApplicationView {
+        private final Application app;
+
+        SafeApplicationView(Application app) {
+            this.app = app;
+        }
+
+        public String getName() {
+            return app != null ? app.getName() : "";
+        }
+
+        public String getLocale() {
+            return (app != null && app.getLocale() != null) ? app.getLocale().toString() : "";
+        }
+
+        public String getProperty(String key) {
+            return (app instanceof org.tinystruct.AbstractApplication && key != null)
+                    ? ((org.tinystruct.AbstractApplication) app).getProperty(key)
+                    : "";
+        }
+
+        @Override
+        public String toString() {
+            return getName();
+        }
     }
 
     static void stripEmptyTextNode(Node node) {
@@ -133,7 +179,7 @@ public class DefaultTemplate implements Template {
 
     @Override
     public String getName() {
-        return engine.NAME;
+        return ScriptEngine.NAME;
     }
 
     @Override
@@ -162,35 +208,54 @@ public class DefaultTemplate implements Template {
         }
     }
 
-    private void processJavaScript(Document doc) throws ApplicationException {
-        if (this.engine != null) {
-            NodeList js = doc.getElementsByTagName("javascript");
-            int length = js.getLength();
-
-            if (length > 0) {
-                try {
-                    ScriptContext context = engine.getContext();
-                    StringWriter sw = new StringWriter();
-                    Writer writer = new PrintWriter(sw, true);
-                    context.setWriter(writer);
-
-                    for (int i = 0; i < length; i++) {
-                        Node node = js.item(i);
-                        Object r = engine.eval(node.getTextContent());
-
-                        String result = (r != null) ? String.valueOf(r) : sw.toString();
-                        Text t = doc.createTextNode(result);
-
-                        Node p = node.getParentNode();
-                        p.appendChild(t);
-                        p.replaceChild(t, node);
-                    }
-                    writer.close();
-                } catch (ScriptException e) {
-                    throw new ApplicationException(e.getMessage(), e);
-                } catch (IOException e) {
-                    throw new ApplicationRuntimeException(e);
+    private void processJavaScript(Document doc, boolean jsEnabled) throws ApplicationException {
+        NodeList js = doc.getElementsByTagName("javascript");
+        int length = js.getLength();
+        if (length <= 0) {
+            return;
+        }
+        if (!jsEnabled) {
+            // Strip server-side <javascript> tags without executing them so raw script source is not emitted.
+            for (int i = length - 1; i >= 0; i--) {
+                Node node = js.item(i);
+                if (node != null && node.getParentNode() != null) {
+                    node.getParentNode().removeChild(node);
                 }
+            }
+            return;
+        }
+        if (JS_DEPRECATION_WARNED.compareAndSet(false, true)) {
+            logger.warning("Server-side <javascript> template evaluation is active (sandboxed with --no-java). "
+                    + "Set '" + JAVASCRIPT_ENABLED_SETTING + "=false' in application.properties to disable it.");
+        }
+        ScriptEngine activeEngine = getOrCreateSandboxedEngine();
+        if (activeEngine != null) {
+            try {
+                ScriptContext context = activeEngine.getContext();
+                StringWriter sw = new StringWriter();
+                Writer writer = new PrintWriter(sw, true);
+                context.setWriter(writer);
+
+                // Snapshot nodes first because replacing nodes mutates the live NodeList
+                List<Node> nodes = new ArrayList<>(length);
+                for (int i = 0; i < length; i++) {
+                    nodes.add(js.item(i));
+                }
+                for (Node node : nodes) {
+                    sw.getBuffer().setLength(0);
+                    Object r = activeEngine.eval(node.getTextContent());
+
+                    String result = (r != null) ? String.valueOf(r) : sw.toString();
+                    Text t = doc.createTextNode(result);
+
+                    Node p = node.getParentNode();
+                    p.replaceChild(t, node);
+                }
+                writer.close();
+            } catch (ScriptException e) {
+                throw new ApplicationException(e.getMessage(), e);
+            } catch (IOException e) {
+                throw new ApplicationRuntimeException(e);
             }
         }
     }
@@ -215,9 +280,10 @@ public class DefaultTemplate implements Template {
 
         if (!this.view.trim().isEmpty()) {
             String view = preprocess(this.view);
-            if(view.contains("<javascript>")) {
+            if (view.contains("<javascript>")) {
+                boolean jsEnabled = !"false".equalsIgnoreCase(config.get(JAVASCRIPT_ENABLED_SETTING));
                 Document doc = parseDocument(view);
-                processJavaScript(doc);
+                processJavaScript(doc, jsEnabled);
 
                 DOMSource domSource = new DOMSource(doc);
                 StringWriter writer = new StringWriter();
@@ -417,6 +483,6 @@ public class DefaultTemplate implements Template {
     }
 
     private static final class SingletonHolder {
-        static final ScriptEngineManager manager = new ScriptEngineManager();
+        static final NashornScriptEngineFactory FACTORY = new NashornScriptEngineFactory();
     }
 }

@@ -7,6 +7,7 @@ import org.tinystruct.data.component.Field;
 import org.tinystruct.data.component.FieldInfo;
 import org.tinystruct.data.component.FieldType;
 import org.tinystruct.data.component.Row;
+import org.tinystruct.data.tools.SQLIdentifier;
 
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -41,6 +42,7 @@ public abstract class AbstractDataRepository implements Repository {
      */
     @Override
     public boolean delete(Object Id, String table) throws ApplicationException {
+        SQLIdentifier.requireTable(table);
         String SQL = "DELETE FROM " + table + " WHERE id=?";
 
         try (DatabaseOperator operator = new DatabaseOperator()) {

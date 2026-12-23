@@ -18,6 +18,7 @@ package org.tinystruct.data.repository;
 import org.tinystruct.ApplicationException;
 import org.tinystruct.data.DatabaseOperator;
 import org.tinystruct.data.component.*;
+import org.tinystruct.data.tools.SQLIdentifier;
 
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -41,6 +42,7 @@ public class PostgreSQLServer extends AbstractDataRepository {
      */
     @Override
     public boolean append(Field ready_fields, String table) throws ApplicationException {
+        SQLIdentifier.requireTable(table);
         List<String> fieldNames = new ArrayList<>();
         StringBuilder expressions = new StringBuilder();
         StringBuilder values = new StringBuilder();
@@ -71,6 +73,7 @@ public class PostgreSQLServer extends AbstractDataRepository {
      */
     @Override
     public Object appendAndGetId(Field ready_fields, String table) throws ApplicationException {
+        SQLIdentifier.requireTable(table);
         List<String> fieldNames = new ArrayList<>();
         StringBuilder expressions = new StringBuilder();
         StringBuilder values = new StringBuilder();
@@ -122,11 +125,12 @@ public class PostgreSQLServer extends AbstractDataRepository {
             }
 
             fieldNames.add(currentProperty);
+            String colName = SQLIdentifier.requireName(currentField.getColumnName());
 
             if (expressions.length() == 0)
-                expressions.append("\"").append(currentField.getColumnName()).append("\"");
+                expressions.append("\"").append(colName).append("\"");
             else
-                expressions.append(dot).append("\"").append(currentField.getColumnName()).append("\"");
+                expressions.append(dot).append("\"").append(colName).append("\"");
 
             if (values.length() == 0)
                 values.append('?');
@@ -145,6 +149,7 @@ public class PostgreSQLServer extends AbstractDataRepository {
      */
     @Override
     public boolean update(Field ready_fields, String table) throws ApplicationException {
+        SQLIdentifier.requireTable(table);
         String dot = ",";
         StringBuilder expressions = new StringBuilder();
         FieldInfo currentField;
@@ -161,11 +166,12 @@ public class PostgreSQLServer extends AbstractDataRepository {
             }
 
             if (currentField.value() != null) {
+                String colName = SQLIdentifier.requireName(currentField.getColumnName());
                 fieldNames.add(currentProperty);
                 if (expressions.length() == 0)
-                    expressions.append("\"").append(currentField.getColumnName()).append("\"").append("=?");
+                    expressions.append("\"").append(colName).append("\"").append("=?");
                 else
-                    expressions.append(dot).append("\"").append(currentField.getColumnName()).append("\"").append("=?");
+                    expressions.append(dot).append("\"").append(colName).append("\"").append("=?");
             }
         }
 

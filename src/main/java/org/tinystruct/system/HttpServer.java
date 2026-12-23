@@ -25,6 +25,7 @@ import org.tinystruct.application.Container;
 import org.tinystruct.application.Context;
 import org.tinystruct.application.Variables;
 import org.tinystruct.data.component.Builder;
+import org.tinystruct.data.component.Struct;
 import org.tinystruct.http.Reforward;
 import org.tinystruct.http.*;
 
@@ -290,6 +291,7 @@ public class HttpServer extends AbstractApplication implements Bootstrap {
 
         private final Settings settings;
         private volatile boolean staticDirWarned = false;
+        private volatile boolean corsMisconfigWarned = false;
 
         private DefaultHttpHandler(Settings settings) {
             this.settings = settings;
@@ -310,40 +312,43 @@ public class HttpServer extends AbstractApplication implements Bootstrap {
         private void doHandle(HttpExchange exchange) throws IOException {
             try {
                 String origin = exchange.getRequestHeaders().getFirst("Origin");
-                // Allow origins: prefer explicit setting, otherwise echo Origin or wildcard
-                String allowOrigin = getAllowOrigin(origin);
+                boolean allowCredentials = "true".equalsIgnoreCase(settings.get("cors.allow.credentials"));
+                String allowOrigin = getAllowOrigin(origin, allowCredentials);
                 if (allowOrigin != null) {
                     exchange.getResponseHeaders().set("Access-Control-Allow-Origin", allowOrigin);
-                }
-                // Make responses vary by Origin when echoing it
-                if (origin != null) {
-                    exchange.getResponseHeaders().set("Vary", "Origin");
-                }
-
-                // Allow credentials if explicitly enabled in settings
-                if ("true".equalsIgnoreCase(settings.get("cors.allow.credentials"))) {
-                    exchange.getResponseHeaders().set("Access-Control-Allow-Credentials", "true");
+                    if (!"*".equals(allowOrigin)) {
+                        exchange.getResponseHeaders().set("Vary", "Origin");
+                    }
+                    if (allowCredentials) {
+                        exchange.getResponseHeaders().set("Access-Control-Allow-Credentials", "true");
+                    }
                 }
 
                 // Expose specific response headers for clients to read (configure via cors.exposed.headers)
                 String exposeHeaders = settings.getOrDefault("cors.exposed.headers", "");
-                exchange.getResponseHeaders().set("Access-Control-Expose-Headers", exposeHeaders);
+                if (!exposeHeaders.isEmpty()) {
+                    exchange.getResponseHeaders().set("Access-Control-Expose-Headers", exposeHeaders);
+                }
 
                 // Handle CORS preflight (OPTIONS) requests up-front: these have no body.
                 if ("OPTIONS".equalsIgnoreCase(exchange.getRequestMethod())) {
-                    String acrMethod = exchange.getRequestHeaders().getFirst("Access-Control-Request-Method");
-                    String acrHeaders = exchange.getRequestHeaders().getFirst("Access-Control-Request-Headers");
-
-                    // Allow methods: prefer configured list, otherwise echo requested or use sensible defaults
-                    String allowMethods = settings.getOrDefault("cors.allowed.methods", acrMethod != null ? acrMethod : "GET,POST,PUT,DELETE,OPTIONS,PATCH");
+                    String configuredMethods = settings.get("cors.allowed.methods");
+                    String allowMethods = (configuredMethods != null && !configuredMethods.trim().isEmpty())
+                            ? configuredMethods
+                            : "GET,POST,PUT,DELETE,OPTIONS,PATCH";
                     exchange.getResponseHeaders().set("Access-Control-Allow-Methods", allowMethods);
 
-                    // Allow headers: prefer configured list, otherwise echo requested or common headers
-                    String allowHeaders = settings.getOrDefault("cors.allowed.headers", acrHeaders != null ? acrHeaders : "Content-Type,Authorization,Mcp-session-id");
+                    String configuredHeaders = settings.get("cors.allowed.headers");
+                    String allowHeaders = (configuredHeaders != null && !configuredHeaders.trim().isEmpty())
+                            ? configuredHeaders
+                            : "Content-Type,Authorization,Mcp-Session-Id,Mcp-Conversation-Id";
                     exchange.getResponseHeaders().set("Access-Control-Allow-Headers", allowHeaders);
 
                     // Cache the preflight response for a configurable duration (seconds)
-                    String maxAge = settings.getOrDefault("cors.preflight.maxage", "3600");
+                    String configuredMaxAge = settings.get("cors.preflight.maxage");
+                    String maxAge = (configuredMaxAge != null && !configuredMaxAge.trim().isEmpty())
+                            ? configuredMaxAge
+                            : "3600";
                     exchange.getResponseHeaders().set("Access-Control-Max-Age", maxAge);
 
                     // No response body for preflight; return 204 No Content
@@ -501,26 +506,45 @@ public class HttpServer extends AbstractApplication implements Bootstrap {
             return false;
         }
 
-        private String getAllowOrigin(String origin) {
-            // Get the configured allowed origins.
+        private String getAllowOrigin(String origin, boolean allowCredentials) {
             String allowedOrigins = settings.get("cors.allowed.origins");
+            boolean unconfiguredOrWildcard = allowedOrigins == null
+                    || allowedOrigins.trim().isEmpty()
+                    || "*".equals(allowedOrigins.trim());
 
-            if (allowedOrigins == null || allowedOrigins.trim().isEmpty()) {
-                return origin != null ? origin : "*";
+            if (allowCredentials) {
+                // Credentialed CORS requires an explicit allowlist; never reflect arbitrary origins.
+                if (unconfiguredOrWildcard) {
+                    if (!corsMisconfigWarned) {
+                        corsMisconfigWarned = true;
+                        logger.warning("CORS misconfiguration: cors.allow.credentials=true requires an explicit "
+                                + "cors.allowed.origins allowlist (not empty or '*'). Omitting CORS headers.");
+                    }
+                    return null;
+                }
+                if (origin == null || origin.isEmpty()) {
+                    return null;
+                }
+                for (String allowed : allowedOrigins.split(",")) {
+                    String trimmed = allowed.trim();
+                    if (!trimmed.isEmpty() && !"*".equals(trimmed) && origin.equalsIgnoreCase(trimmed)) {
+                        return origin;
+                    }
+                }
+                return null;
             }
 
-            if ("*".equals(allowedOrigins)) {
-                // If credentials are allowed, we MUST echo the origin instead of returning "*"
-                if ("true".equalsIgnoreCase(settings.get("cors.allow.credentials"))) {
-                    return origin != null ? origin : "*";
-                }
+            if (unconfiguredOrWildcard) {
                 return "*";
             }
 
-            if (origin != null) {
-                String[] origins = allowedOrigins.split(",");
-                for (String allowed : origins) {
-                    if (origin.equalsIgnoreCase(allowed.trim())) {
+            if (origin != null && !origin.isEmpty()) {
+                for (String allowed : allowedOrigins.split(",")) {
+                    String trimmed = allowed.trim();
+                    if ("*".equals(trimmed)) {
+                        return "*";
+                    }
+                    if (!trimmed.isEmpty() && origin.equalsIgnoreCase(trimmed)) {
                         return origin;
                     }
                 }
@@ -558,11 +582,20 @@ public class HttpServer extends AbstractApplication implements Bootstrap {
                         return ResponseStatus.UNAUTHORIZED;
                     }
 
+                    String clockSkewSeconds = settings.get("jwt.clock.skew.seconds");
+                    if (clockSkewSeconds != null && !clockSkewSeconds.trim().isEmpty()) {
+                        try {
+                            jwtManager.withClockSkewSeconds(Long.parseLong(clockSkewSeconds.trim()));
+                        } catch (IllegalArgumentException e) {
+                            logger.warning("Invalid jwt.clock.skew.seconds value: " + clockSkewSeconds);
+                        }
+                    }
+
                     String timezone = settings.get("jwt.timezone");
                     if (timezone != null && !timezone.trim().isEmpty()) {
                         try {
                             jwtManager.withTimezone(timezone);
-                        } catch (NumberFormatException e) {
+                        } catch (java.time.DateTimeException | IllegalArgumentException e) {
                             logger.warning("Invalid jwt.timezone value: " + timezone);
                         }
                     }
@@ -593,20 +626,29 @@ public class HttpServer extends AbstractApplication implements Bootstrap {
         }
 
         private void handleSSE(ServerRequest request, ServerResponse response, Context context) throws IOException, ApplicationException {
-            // Set SSE headers
-            String charsetName = settings.getOrDefault("default.file.encoding", Charset.defaultCharset().name());
-            response.addHeader(Header.CONTENT_TYPE.name(), "text/event-stream; charset=" + charsetName);
-            response.addHeader(Header.CACHE_CONTROL.name(), "no-cache");
-            response.addHeader(Header.CONNECTION.name(), "keep-alive");
-            response.addHeader(Header.TRANSFER_ENCODING.name(), "chunked");
-            response.addHeader("X-Accel-Buffering", "no");
-
             String query = request.getParameter("q");
-            if (query != null) {
+            if ((query == null || query.isEmpty())
+                    && "enabled".equalsIgnoreCase(this.settings.get("default.url_rewrite"))) {
+                String path = request.getPath();
+                if (path != null && path.length() > 1) {
+                    query = path.substring(1);
+                }
+            }
+            if (query != null && !query.isEmpty()) {
                 Method method = request.method();
                 Action.Mode mode = Action.Mode.fromName(method.name());
                 Object call = ApplicationManager.call(query, context, mode);
                 if (!response.isClosed()) {
+                    // If the SSE action rejected the request (e.g. 401 Unauthorized), send the error
+                    // response immediately instead of opening an SSE stream or registering a client.
+                    if (response.status() != null && response.status() != ResponseStatus.OK) {
+                        response.addHeader(Header.CONTENT_TYPE.name(), "application/json; charset=UTF-8");
+                        byte[] errBytes = call != null ? String.valueOf(call).getBytes(StandardCharsets.UTF_8) : new byte[0];
+                        response.writeAndFlush(errBytes);
+                        response.close();
+                        return;
+                    }
+
                     String sessionId = context.getId();
                     // Let the action handler inject a specific push manager via context (e.g. MCPPushManager);
                     // fall back to the generic SSEPushManager if none was specified.
@@ -614,6 +656,25 @@ public class HttpServer extends AbstractApplication implements Bootstrap {
                     SSEPushManager pushManager = (pmAttr instanceof SSEPushManager)
                             ? (SSEPushManager) pmAttr
                             : SSEPushManager.getInstance();
+
+                    // Refuse before any SSE header is sent: once the 200 stream is open, a client
+                    // the manager will not register can no longer be told why.
+                    if (!pushManager.canRegister(sessionId)) {
+                        response.setStatus(ResponseStatus.SERVICE_UNAVAILABLE);
+                        response.addHeader(Header.CONTENT_TYPE.name(), "application/json; charset=UTF-8");
+                        response.writeAndFlush("{\"error\":\"Too many SSE clients\"}".getBytes(StandardCharsets.UTF_8));
+                        response.close();
+                        return;
+                    }
+
+                    // Set SSE headers only after the action succeeds
+                    String charsetName = settings.getOrDefault("default.file.encoding", Charset.defaultCharset().name());
+                    response.addHeader(Header.CONTENT_TYPE.name(), "text/event-stream; charset=" + charsetName);
+                    response.addHeader(Header.CACHE_CONTROL.name(), "no-cache");
+                    response.addHeader(Header.CONNECTION.name(), "keep-alive");
+                    response.addHeader(Header.TRANSFER_ENCODING.name(), "chunked");
+                    response.addHeader("X-Accel-Buffering", "no");
+
                     response.setStatus(ResponseStatus.OK);
                     // Ensure chunked streaming for SSE before any write
                     response.sendHeaders(-1);
@@ -636,10 +697,15 @@ public class HttpServer extends AbstractApplication implements Bootstrap {
                     } else if (registration == null) {
                         if (request.method() != Method.GET) {
                             response.writeAndFlush(String.valueOf(call).getBytes(StandardCharsets.UTF_8));
-                            response.close();
                         }
+                        // Not registered (limit reached in a race, shutdown, or a stream already
+                        // open for this session): nothing will ever write to this exchange, so
+                        // close it instead of leaving the client waiting.
+                        response.close();
                     }
                 }
+            } else {
+                sendErrorResponse(response.get(), 400, "Bad Request: missing SSE endpoint.");
             }
         }
 
@@ -996,6 +1062,12 @@ public class HttpServer extends AbstractApplication implements Bootstrap {
                         if (!typeSet) response.setContentType("application/octet-stream");
                         response.setStatus(ResponseStatus.OK);
                         response.writeAndFlush((ByteBuffer) message);
+                    } else if (message instanceof Struct struct) {
+                        // A Builder/Builders result: the action stays dual-mode (the CLI prints
+                        // toString()); here its UTF-8 bytes are written without an interim String.
+                        if (!typeSet) response.setContentType(contentType);
+                        response.setStatus(ResponseStatus.OK);
+                        response.writeAndFlush(struct.toByteBuffer());
                     } else {
                         byte[] bytes;
                         if (message != null) {
@@ -1042,6 +1114,10 @@ public class HttpServer extends AbstractApplication implements Bootstrap {
                         if (!typeSet) response.setContentType("application/octet-stream");
                         response.setStatus(ResponseStatus.OK);
                         response.writeAndFlush((byte[]) result);
+                    } else if (result instanceof Struct struct) {
+                        if (!typeSet) response.setContentType("text/html; charset=UTF-8");
+                        response.setStatus(ResponseStatus.OK);
+                        response.writeAndFlush(struct.toByteBuffer());
                     } else {
                         if (!typeSet) {
                             response.setContentType("text/html; charset=UTF-8");

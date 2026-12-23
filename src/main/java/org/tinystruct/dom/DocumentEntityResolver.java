@@ -22,6 +22,7 @@ import org.xml.sax.SAXException;
 
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.StringReader;
 import java.util.HashMap;
 import java.util.Map;
 
@@ -35,30 +36,29 @@ public class DocumentEntityResolver implements EntityResolver {
     }
 
     /**
-     * Converts a public DTD into a local one
-     *
-     * @param publicId Unused but required by EntityResolver interface
-     * @param systemId The DTD that is being requested
-     * @return The InputSource for the DTD
-     * @throws org.xml.sax.SAXException If anything goes wrong
+     * Converts a known public DTD into a local classpath InputSource; returns an empty
+     * InputSource (never {@code null}) for unknown entities so XML parsers do not fetch
+     * external network/filesystem URIs (mitigating XXE / SSRF, CWE-611).
      */
     @Override
-	public InputSource resolveEntity(String publicId, String systemId)
+    public InputSource resolveEntity(String publicId, String systemId)
             throws SAXException {
-        InputSource source;
+        InputSource source = null;
 
         try {
-            String path = doctypeMap.get(publicId);
-            source = getInputSource(path, null);
-            if (source != null) {
-                path = doctypeMap.get(systemId);
-                source = getInputSource(path, source);
+            if (publicId != null) {
+                String path = doctypeMap.get(publicId);
+                source = getInputSource(path, null);
+            }
+            if (source == null && systemId != null) {
+                String path = doctypeMap.get(systemId);
+                source = getInputSource(path, null);
             }
         } catch (Exception e) {
             throw new SAXException(e.toString());
         }
 
-        return source;
+        return source != null ? source : new InputSource(new StringReader(""));
     }
 
     private InputSource getInputSource(String path, InputSource source) {
