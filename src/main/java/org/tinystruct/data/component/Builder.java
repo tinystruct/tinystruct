@@ -25,7 +25,6 @@ import java.lang.reflect.Array;
 import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 import java.util.HashMap;
-import java.util.logging.Logger;
 
 /**
  * Optimized Builder class represents a key-value data structure, similar to a JSON object.
@@ -719,70 +718,6 @@ public final class Builder extends HashMap<String, Object> implements Struct {
         }
 
         return pos;
-    }
-
-    /**
-     * Optimized brace matching
-     */
-    static int findMatchingBrace(String content, int start) {
-        int depth = 0;
-        boolean inQuotes = false;
-
-        for (int i = start; i < content.length(); i++) {
-            char c = content.charAt(i);
-
-            if (inQuotes && c == ESCAPE_CHAR) {
-                i++; // Skip escaped character inside string
-                continue;
-            }
-
-            if (c == QUOTE) {
-                inQuotes = !inQuotes;
-            } else if (!inQuotes) {
-                if (c == LEFT_BRACE) {
-                    depth++;
-                } else if (c == RIGHT_BRACE) {
-                    depth--;
-                    if (depth == 0) {
-                        return i;
-                    }
-                }
-            }
-        }
-
-        return -1;
-    }
-
-    /**
-     * Optimized bracket matching
-     */
-    static int findMatchingBracket(String content, int start) {
-        int depth = 0;
-        boolean inQuotes = false;
-
-        for (int i = start; i < content.length(); i++) {
-            char c = content.charAt(i);
-
-            if (inQuotes && c == ESCAPE_CHAR) {
-                i++; // Skip escaped character inside string
-                continue;
-            }
-
-            if (c == QUOTE) {
-                inQuotes = !inQuotes;
-            } else if (!inQuotes) {
-                if (c == LEFT_BRACKETS) {
-                    depth++;
-                } else if (c == RIGHT_BRACKETS) {
-                    depth--;
-                    if (depth == 0) {
-                        return i;
-                    }
-                }
-            }
-        }
-
-        return -1;
     }
 
     /**
