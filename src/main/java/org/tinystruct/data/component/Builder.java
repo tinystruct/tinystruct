@@ -34,7 +34,8 @@ import java.util.logging.Logger;
 public final class Builder extends HashMap<String, Object> implements Struct {
 
     private static final long serialVersionUID = 3484789992424316230L;
-    private static final Logger logger = Logger.getLogger(Builder.class.getName());
+    private static final BigDecimal LONG_MIN = BigDecimal.valueOf(Long.MIN_VALUE);
+    private static final BigDecimal LONG_MAX = BigDecimal.valueOf(Long.MAX_VALUE);
 
     /** Default initial capacity for JSON serialization buffers. */
     static final int DEFAULT_BUFFER_CAPACITY = 256;
@@ -501,8 +502,8 @@ public final class Builder extends HashMap<String, Object> implements Struct {
         if (maxDepth < 1 || maxDepth > ParseContext.DEFAULT_MAX_DEPTH) {
             throw new IllegalArgumentException("maxDepth must be from 1 to " + ParseContext.DEFAULT_MAX_DEPTH + ": " + maxDepth);
         }
-        StrictStruct.validate(json, LEFT_BRACE, maxDepth);
-        parse(json, new ParseContext(maxDepth));
+        // Checks and builds in one pass; this Builder changes only if the whole text is accepted.
+        StrictStruct.parseObject(json, maxDepth, this);
     }
 
     /**
@@ -810,98 +811,89 @@ public final class Builder extends HashMap<String, Object> implements Struct {
             return Boolean.FALSE;
         }
 
-        // Try to parse as number without regex first
-        if (isNumericFast(trimmed)) {
-            return parseNumericValue(trimmed);
+        Number number = parseNumber(trimmed);
+        if (number != null) {
+            return number;
         }
 
         return value; // Return original to preserve whitespace
     }
 
     /**
-     * Fast numeric check without regex
+     * Parse a number token as the narrowest of {@link Integer}, {@link Long} or {@link BigDecimal}
+     * that holds it, or return {@code null} when the token is not shaped like a number, so the
+     * caller keeps it as text.
+     *
+     * <p>A number is an optional {@code -}, then digits ({@link Character#isDigit}, as
+     * {@link Integer#parseInt} accepts them) with at most one {@code .} and at most one exponent
+     * ({@code e} or {@code E}, not first, optionally followed by {@code +} or {@code -}). An integer
+     * within {@code int} range is an {@code Integer}, one within {@code long} range a {@code Long},
+     * and anything else (a fraction, an exponent, or a larger integer) a {@code BigDecimal}.</p>
+     *
+     * <p>One scan both checks the shape and tells an integer from a fraction, so the token is read
+     * once before it is parsed, and no {@link NumberFormatException} is thrown and caught on the way.
+     * Trying each type in turn threw once for every long and twice for every fraction, and those
+     * exceptions cost more than the rest of parsing a number-heavy document.</p>
+     *
+     * @param value trimmed token
+     * @return the number, or {@code null} if {@code value} is not shaped like a number
+     * @throws IllegalArgumentException if the token is shaped like a number but is not one
+     *                                  (for example {@code 1e} or {@code .})
      */
-    static boolean isNumericFast(String str) {
-        if (str.isEmpty()) return false;
-
-        int start = 0;
-        if (str.charAt(0) == '-') {
-            if (str.length() == 1) return false;
-            start = 1;
+    static Number parseNumber(String value) {
+        int length = value.length();
+        int start = (length > 0 && value.charAt(0) == '-') ? 1 : 0;
+        if (length == start) {
+            return null; // empty, or a lone '-'
         }
 
         boolean hasDecimal = false;
         boolean hasExponent = false;
-
-        for (int i = start; i < str.length(); i++) {
-            char c = str.charAt(i);
-            if (Character.isDigit(c)) {
+        for (int i = start; i < length; i++) {
+            char c = value.charAt(i);
+            if ((c >= '0' && c <= '9') || Character.isDigit(c)) {
                 continue;
-            } else if (c == '.' && !hasDecimal && !hasExponent) {
+            }
+            if (c == '.' && !hasDecimal && !hasExponent) {
                 hasDecimal = true;
             } else if ((c == 'e' || c == 'E') && !hasExponent && i > start) {
                 hasExponent = true;
-                if (i + 1 < str.length() && (str.charAt(i + 1) == '+' || str.charAt(i + 1) == '-')) {
+                if (i + 1 < length && (value.charAt(i + 1) == '+' || value.charAt(i + 1) == '-')) {
                     i++; // Skip sign after exponent
                 }
             } else {
-                return false;
+                return null;
             }
         }
 
-        return true;
-    }
-
-    /**
-     * Optimized numeric value parsing
-     */
-    static Number parseNumericValue(String value) {
         try {
-            return Integer.parseInt(value);
-        } catch (NumberFormatException ignored) {
-        }
-        try {
-            return Long.parseLong(value);
-        } catch (NumberFormatException ignored) {
-        }
-        try {
-            return new BigDecimal(value);
-        } catch (NumberFormatException ignored) {
-        }
-        throw new IllegalArgumentException("Invalid number: " + value);
-    }
-
-    /**
-     * Optimized position seeking with reduced character array allocation
-     */
-    private int seekPosition(String value) {
-        int depth = 0;
-        boolean inQuotes = false;
-        int length = value.length();
-
-        for (int i = 0; i < length; i++) {
-            char c = value.charAt(i);
-
-            if (inQuotes && c == ESCAPE_CHAR) {
-                i++; // Skip escaped character inside string
-                continue;
-            }
-
-            if (c == QUOTE) {
-                inQuotes = !inQuotes;
-            } else if (!inQuotes) {
-                if (c == LEFT_BRACE) {
-                    depth++;
-                } else if (c == RIGHT_BRACE) {
-                    depth--;
-                    if (depth == 0) {
-                        return i + 1;
+            if (!hasDecimal && !hasExponent) {
+                // Every char after the sign is a digit, and a BMP digit is one char.
+                int digits = length - start;
+                if (digits <= 18) {
+                    // At most 18 digits always fits a long.
+                    long v = Long.parseLong(value);
+                    if (v >= Integer.MIN_VALUE && v <= Integer.MAX_VALUE) {
+                        return (int) v;
                     }
+                    return v;
                 }
+                // Longer tokens (19+ digits, possibly leading zeros): decide by value, not length,
+                // as Integer.parseInt / Long.parseLong would.
+                BigDecimal big = new BigDecimal(value);
+                if (big.compareTo(LONG_MIN) >= 0 && big.compareTo(LONG_MAX) <= 0) {
+                    long v = big.longValue();
+                    if (v >= Integer.MIN_VALUE && v <= Integer.MAX_VALUE) {
+                        return (int) v;
+                    }
+                    return v;
+                }
+                return big;
             }
+            return new BigDecimal(value);
+        } catch (NumberFormatException e) {
+            throw new IllegalArgumentException("Invalid number: " + value, e);
         }
-
-        return length;
     }
 
     @Override

@@ -170,8 +170,8 @@ public final class Builders extends ArrayList<Builder> implements Struct {
         if (maxDepth < 1 || maxDepth > ParseContext.DEFAULT_MAX_DEPTH) {
             throw new IllegalArgumentException("maxDepth must be from 1 to " + ParseContext.DEFAULT_MAX_DEPTH + ": " + maxDepth);
         }
-        StrictStruct.validate(json, LEFT_BRACKETS, maxDepth);
-        parse(json, new ParseContext(maxDepth));
+        // Checks and builds in one pass; this Builders changes only if the whole text is accepted.
+        StrictStruct.parseArray(json, maxDepth, this);
     }
 
     /**
