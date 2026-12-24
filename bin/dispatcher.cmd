@@ -19,7 +19,7 @@
 set "MAVEN_REPO=%USERPROFILE%\.m2\repository\org\tinystruct\tinystruct"
 @REM Consolidate classpath entries, initialize ROOT and VERSION
 set "ROOT=%~dp0.."
-set "VERSION=1.8.4"
+set "VERSION=1.8.5"
 
 @REM Strip launcher-only flags while preserving remaining arguments verbatim
 set "UPGRADE_JDK=0"
