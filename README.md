@@ -169,25 +169,24 @@ You can access the below URLs:
 * <a href="http://localhost:8080/?q=say/Praise%20to%20the%20Lord!">http://localhost:8080/?q=say/Praise%20to%20the%20Lord! </a>
 * <a href="http://localhost:8080/?q=praise">http://localhost:8080/?q=praise</a>
 
-Performance Test
+Performance
 --
-```tcsh 
-$ wrk -t12 -c400 -d30s "http://127.0.0.1:8080/?q=say/Praise the Lord!"
+[HttpArena](https://http-arena.com/) results for tinystruct 1.8.5 with
+tinystruct-netty-http-server 1.1.21 (Java 27), measured on a 64-core
+AMD Threadripper PRO 3995WX:
 
-Running 30s test @ http://127.0.0.1:8080/?q=say/Praise the Lord!
-12 threads and 400 connections
+| Test                       | Connections | Requests/sec | p99 latency |
+|----------------------------|------------:|-------------:|------------:|
+| Baseline, HTTP/1.1         |       4,096 |    2,377,437 |     3.36 ms |
+| Baseline, cleartext HTTP/2 |         256 |    3,104,323 |    17.15 ms |
+| Async                      |      32,000 |    2,305,556 |    23.30 ms |
+| Limited connections        |       4,096 |    1,812,382 |    42.40 ms |
+| JSON over TLS              |       4,096 |      846,345 |    11.51 ms |
 
-Thread Stats   Avg      Stdev     Max       +/- Stdev
-Latency        17.44ms  33.42ms   377.73ms  88.98%
-Req/Sec        7.27k    1.66k     13.55k    69.94%
+Source: [tinystruct results in the HttpArena repository](https://github.com/http-arena/HttpArena/blob/main/site/data/results/tinystruct.json).
+The benchmark application is in [frameworks/tinystruct](https://github.com/http-arena/HttpArena/tree/main/frameworks/tinystruct).
 
-2604473 requests in 30.02s, 524.09MB read
-
-Requests/sec:  86753.98
-Transfer/sec:  17.46MB
-
-```
-Handling over **86,000** requests per second with low average latency (~17.44ms), indicating the endpoint is highly efficient under heavy load. this shows the raw power and efficiency of the **tinystruct framework**. But it's not just about the performance numbers. It's about the **philosophy** behind it.
+But it's not just about the performance numbers. It's about the **philosophy** behind it.
 
 ### What makes tinystruct framework modern?
 
